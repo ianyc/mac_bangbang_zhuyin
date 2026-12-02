@@ -5,11 +5,21 @@ import Foundation
 let usage = """
 用法：
   bangbang-tool build-lm --data <小麥資料夾> --weights <讀音比例檔> [--discouraged <少用字檔>] --out <模型檔> [--heldout <檔案>] [--min-bigram N] [語料檔...]
-  bangbang-tool convert --lm <模型檔> <注音，音節以空白分隔>
-  bangbang-tool reading --lm <模型檔> <中文>
-  bangbang-tool eval --lm <模型檔> <測試句檔> [--limit N] [--show N]
+  bangbang-tool convert [--lm <模型檔>] <注音，音節以空白分隔>
+  bangbang-tool lookup  [--lm <模型檔>] <注音>
+  bangbang-tool score   [--lm <模型檔>] <詞> <詞> ...
+  bangbang-tool reading [--lm <模型檔>] <中文> ...
+  bangbang-tool eval    [--lm <模型檔>] <測試句檔> [--limit N] [--show N] [--timing]
+  bangbang-tool keys    [--lm <模型檔>] [--memory <記憶檔>] "<按鍵>"
+  bangbang-tool tis     列出系統輸入方式裡的棒棒注音（是否註冊、啟用、選用）
   bangbang-tool register <輸入法 .app 路徑>
+沒有指定 --lm 時，使用 repo 的 build/bangbang-v3.lm。
 """
+
+/// 沒有指定 --lm 時用的模型檔：從這個原始檔的位置推算 repo 根目錄（同 Windows 版編譯時寫入的路徑）。
+let defaultModelPath = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    .appendingPathComponent("build/bangbang-v3.lm").path
 
 var args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else {
@@ -26,10 +36,7 @@ func option(_ name: String) -> String? {
 }
 
 func loadModel() -> LanguageModel {
-    guard let path = option("--lm") else {
-        print(usage)
-        exit(1)
-    }
+    let path = option("--lm") ?? defaultModelPath
     do {
         return try LanguageModel.load(from: URL(fileURLWithPath: path))
     } catch {
@@ -120,7 +127,7 @@ case "score":
 case "keys":
     // 模擬按鍵，例如：keys --lm x.lm "5j/ jp6<down>2<enter>"
     // 特殊鍵：<space> <enter> <esc> <bs> <del> <left> <right> <up> <down> <home> <end>，大寫字母代表 Shift+字母
-    // <pick:字> 在候選窗裡選指定的字（自動換頁）
+    // <pick:字> 在候選窗裡選指定的字（自動換頁）；<opt:,> 是 ⌥＋鍵、<shift:,> 是 Shift＋鍵（鍵寫沒按 Shift 時的字元）
     let memoryPath = option("--memory")  // 指定記憶檔（會寫入，請用副本）
     let lm = loadModel()
     let session = InputSession(lm: lm, userModel: UserModel(lm: lm, fileURL: memoryPath.map { URL(fileURLWithPath: $0) }))
@@ -142,7 +149,13 @@ case "keys":
     while !chars.isEmpty {
         let key: KeyEvent
         var label = String(chars[0])
-        if chars[0] == "<", let close = chars.firstIndex(of: ">"), String(chars[1..<close]).hasPrefix("pick:") {
+        if chars[0] == "<", let close = chars.firstIndex(of: ">"), close == 6 || close == 8,
+           let prefix = ["opt:", "shift:"].first(where: { String(chars[1..<close]).hasPrefix($0) }) {
+            let c = chars[close - 1]
+            key = prefix == "opt:" ? .option(c) : .character(c, shift: true)
+            label = String(chars[0...close])
+            chars.removeFirst(close + 1)
+        } else if chars[0] == "<", let close = chars.firstIndex(of: ">"), String(chars[1..<close]).hasPrefix("pick:") {
             let target = String(chars[6..<close])
             label = String(chars[0...close])
             chars.removeFirst(close + 1)
@@ -178,6 +191,8 @@ case "reading":
 case "eval":
     let limit = option("--limit").flatMap(Int.init) ?? .max
     let show = option("--show").flatMap(Int.init) ?? 30
+    let timing = args.contains("--timing")
+    args.removeAll { $0 == "--timing" }
     let lm = loadModel()
     guard let path = args.first else {
         print(usage)
@@ -192,6 +207,30 @@ case "eval":
     }
     print(String(format: "句子 %d 句，整句全對 %.1f%%，逐字正確率 %.2f%%（%.1f 秒）",
                  r.sentences, r.sentenceAccuracy * 100, r.charAccuracy * 100, Date().timeIntervalSince(start)))
+    if timing, r.sentences > 0 {
+        print(String(format: "其中整句選字 %.2f 秒（每句 %.3f 毫秒），其餘是中文轉注音與比對",
+                     r.decodeSeconds, r.decodeSeconds * 1000 / Double(r.sentences)))
+    }
+
+case "tis":
+    // 系統輸入方式裡的棒棒注音（含改名前的 BunbunZhuyin），以及目前選用的輸入法。只讀不改。
+    func property(_ source: TISInputSource, _ key: CFString) -> Any? {
+        guard let p = TISGetInputSourceProperty(source, key) else { return nil }
+        return Unmanaged<AnyObject>.fromOpaque(p).takeUnretainedValue()
+    }
+    let sources = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource] ?? []
+    var found = false
+    for source in sources {
+        guard let id = property(source, kTISPropertyInputSourceID) as? String,
+              id.hasPrefix("com.ychsiao.inputmethod.") else { continue }
+        found = true
+        let enabled = (property(source, kTISPropertyInputSourceIsEnabled) as? Bool) == true
+        let selected = (property(source, kTISPropertyInputSourceIsSelected) as? Bool) == true
+        print("\(id)\t名稱：\(property(source, kTISPropertyLocalizedName) as? String ?? "-")\t已啟用：\(enabled ? "是" : "否")\t使用中：\(selected ? "是" : "否")")
+    }
+    if !found { print("系統輸入方式裡沒有棒棒注音") }
+    let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+    print("目前的輸入法：\(property(current, kTISPropertyLocalizedName) as? String ?? "-")（\(property(current, kTISPropertyInputSourceID) as? String ?? "-")）")
 
 case "register":
     guard let path = args.first else {

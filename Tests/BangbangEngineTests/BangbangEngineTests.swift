@@ -62,8 +62,10 @@ final class BopomofoTests: XCTestCase {
         composer.receive(.rime(1))       // ㄚ
         composer.receive(.consonant(3))  // ㄇ 取代 ㄅ
         XCTAssertEqual(composer.display, "ㄇㄚ")
-        composer.backspace()             // 刪掉最後輸入的 ㄇ
-        XCTAssertEqual(composer.display, "ㄚ")
+        composer.backspace()             // 刪掉最靠近游標的 ㄚ（不是最後輸入的 ㄇ）
+        XCTAssertEqual(composer.display, "ㄇ")
+        composer.backspace()
+        XCTAssertTrue(composer.isEmpty)
     }
 }
 
@@ -114,32 +116,102 @@ final class InputSessionTests: XCTestCase {
     /// 全形標點不論何時都進入組字區，按 Enter 才送出（同微軟新注音）。
     func testFullWidthPunctuationEntersComposition() {
         let session = InputSession(lm: makeLM())
-        let out = session.handle(.character(",", shift: true))
+        let out = session.handle(.option(","))
         XCTAssertTrue(out.handled)
         XCTAssertEqual(out.commit, "")
         XCTAssertEqual(session.markedText, "，")
-        session.handle(.character(".", shift: true))
-        session.handle(.character("'", shift: false))
-        session.handle(.character("[", shift: false))
-        XCTAssertEqual(session.handle(.enter).commit, "，。、「")
+        session.handle(.option("."))
+        session.handle(.option("'"))
+        session.handle(.option("["))
+        XCTAssertEqual(session.handle(.enter).commit, "，。、【")
+        XCTAssertFalse(session.isComposing)
+    }
+
+    /// Shift＋標點與 ' [ ] 是半形，沒有組字時直接送出（比照微軟注音）。
+    func testShiftedAndBracketKeysAreHalfWidth() {
+        let cases: [(KeyEvent, String)] = [
+            (.character(",", shift: true), "<"), (.character(".", shift: true), ">"), (.character("1", shift: true), "!"),
+            (.character("`", shift: false), "`"), (.character("`", shift: true), "~"),
+            (.character("9", shift: true), "("), (.character("0", shift: true), ")"),
+            (.character("[", shift: false), "["), (.character("]", shift: false), "]"),
+            (.character(";", shift: true), ":"), (.character("'", shift: false), "'"),
+            (.character("'", shift: true), "\""), (.character("/", shift: true), "?"),
+        ]
+        for (key, text) in cases {
+            let session = InputSession(lm: makeLM())
+            let out = session.handle(key)
+            XCTAssertTrue(out.handled, text)
+            XCTAssertEqual(out.commit, text, "沒有組字時直接送出")
+            XCTAssertFalse(session.isComposing, text)
+        }
+    }
+
+    /// ⌥＋, . ; ' [ ] 打全形標點；其他 ⌥ 組合鍵交給 App。
+    func testOptionKeysTypeFullWidth() {
+        let session = InputSession(lm: makeLM())
+        for c in ",.;'[]" { XCTAssertTrue(session.handle(.option(c)).handled, String(c)) }
+        XCTAssertEqual(session.markedText, "，。；、【】")
+        XCTAssertEqual(session.handle(.enter).commit, "，。；、【】")
+        XCTAssertFalse(session.handle(.option("c")).handled)
+    }
+
+    /// 候選順序：「，」的第二個是「、」；「【」之後是「「」「『」，「】」同理。
+    func testOptionPunctuationCandidates() {
+        func candidates(_ c: Character) -> [String] {
+            let session = InputSession(lm: makeLM())
+            session.handle(.option(c))
+            XCTAssertTrue(session.handle(.down).handled)
+            return session.candidateList?.items.map(\.text) ?? []
+        }
+        XCTAssertEqual(Array(candidates(",").prefix(3)), ["，", "、", ","])
+        XCTAssertEqual(Array(candidates("[").prefix(3)), ["【", "「", "『"])
+        XCTAssertEqual(Array(candidates("]").prefix(3)), ["】", "」", "』"])
+        XCTAssertEqual(candidates(".").first, "。")
+        XCTAssertEqual(candidates(";").first, "；")
+        XCTAssertEqual(candidates("'").first, "、")
+    }
+
+    /// 組字中打半形符號：和 Shift＋字母一樣放進組字區，跟著句子一起送出。
+    func testHalfWidthInsideComposition() {
+        let session = InputSession(lm: makeLM())
+        type(session, "su3")
+        session.handle(.character(",", shift: true))
+        type(session, "cl3")
+        XCTAssertEqual(session.markedText, "你<好")
+        XCTAssertEqual(session.handle(.enter).commit, "你<好")
+    }
+
+    /// 拼注音時 Backspace 刪最靠近游標的符號：先打 ㄏㄨ 再打 ㄈ（取代成 ㄈㄨ），刪的是 ㄨ。
+    func testBackspaceDeletesComponentNearestTheCursor() {
+        let session = InputSession(lm: makeLM())
+        type(session, "cjz")
+        XCTAssertEqual(session.markedText, "ㄈㄨ")
+        session.handle(.backspace)
+        XCTAssertEqual(session.markedText, "ㄈ")
+        type(session, "u,")  // ㄧ ㄝ
+        XCTAssertEqual(session.markedText, "ㄈㄧㄝ")
+        session.handle(.backspace)
+        XCTAssertEqual(session.markedText, "ㄈㄧ")
+        session.handle(.backspace)
+        session.handle(.backspace)
         XCTAssertFalse(session.isComposing)
     }
 
     /// 符號按 ↓：列出全形／半形與同一個鍵上的另一個符號，例如「：」也能換成「；」。
     func testSymbolCandidates() {
         let session = InputSession(lm: makeLM())
-        session.handle(.character(";", shift: true))
+        session.handle(.option(";"))
         XCTAssertTrue(session.handle(.down).handled)
-        XCTAssertEqual(session.candidateList!.items.map(\.text), ["：", ":", "；", ";"])
-        session.handle(.character("3", shift: false))
-        XCTAssertEqual(session.markedText, "；")
-        XCTAssertEqual(session.handle(.enter).commit, "；")
+        XCTAssertEqual(session.candidateList!.items.map(\.text), ["；", "：", ":", ";"])
+        session.handle(.character("2", shift: false))
+        XCTAssertEqual(session.markedText, "：")
+        XCTAssertEqual(session.handle(.enter).commit, "：")
     }
 
     func testSymbolCandidatesInsideSentence() {
         let session = InputSession(lm: makeLM())
         type(session, "su3")
-        session.handle(.character(",", shift: true))
+        session.handle(.option(","))
         type(session, "cl3")
         XCTAssertEqual(session.markedText, "你，好")
         session.handle(.left)
@@ -147,8 +219,8 @@ final class InputSessionTests: XCTestCase {
         session.handle(.down)
         let items = session.candidateList!.items
         XCTAssertEqual(items.first?.text, "，")
-        XCTAssertTrue(items.contains { $0.text == "," })
-        session.handle(.character("2", shift: false))
+        let comma = items.firstIndex { $0.text == "," }!
+        session.handle(.character(Character(String(comma + 1)), shift: false))
         XCTAssertEqual(session.markedText, "你,好")
         XCTAssertEqual(session.composition.cursor, 2, "選完游標移到符號後面")
     }
@@ -310,6 +382,17 @@ final class InputSessionTests: XCTestCase {
         XCTAssertEqual(session.markedText, "你好")
     }
 
+    /// 組字區上限 30 格（比照 Windows 版）：打到第 31 格才自動送出最前面的詞。
+    func testCompositionHoldsThirtyCells() {
+        let session = InputSession(lm: makeLM())
+        XCTAssertEqual(session.maxCompositionLength, 30)
+        let outputs = type(session, String(repeating: "su3", count: 30))
+        XCTAssertEqual(outputs.map(\.commit).joined(), "", "30 格以內都留在組字區")
+        XCTAssertEqual(session.composition.count, 30)
+        XCTAssertEqual(type(session, "su3").map(\.commit).joined(), "你", "第 31 格送出最前面的詞")
+        XCTAssertEqual(session.composition.count, 30)
+    }
+
     func testUserChoiceIsRemembered() {
         let lm = makeLM()
         let memory = UserModel(lm: lm, fileURL: nil)
@@ -395,6 +478,94 @@ final class UserModelTests: XCTestCase {
         pick(session, "妳")  // 句首選「妳」
         type(session, "cl3su3")  // 「好」後面的 ㄋㄧˇ
         XCTAssertEqual(session.markedText, "好你")
+    }
+
+    // MARK: - 記憶檔（比照 Windows 版）
+
+    /// 每個測試用自己的暫存資料夾。
+    private func temporaryMemoryFile() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bangbang-memory-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir.appendingPathComponent("user-model.json")
+    }
+
+    /// 另一台電腦的記憶檔：句首選過「妳」。
+    private let otherMacMemory = #"{"version":2,"contextual":{"<s>\t妳\tㄋㄧˇ":{"count":1,"lastUsed":1}},"unigram":{"妳\tㄋㄧˇ":{"count":1,"lastUsed":1}}}"#
+
+    /// 記憶檔被換掉（例如從另一台電腦複製過來）時，下次組字前重新載入，不用重新啟動輸入法。
+    func testReloadsWhenFileIsReplaced() throws {
+        let lm = makeLM()
+        let url = try temporaryMemoryFile()
+        let session = InputSession(lm: lm, userModel: UserModel(lm: lm, fileURL: url))
+        XCTAssertEqual(defaultChoice(session), "你")
+        try otherMacMemory.write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertEqual(defaultChoice(session), "妳", "下次組字前重新載入")
+    }
+
+    /// 刪掉記憶檔就是清除記憶：執行中的輸入法也跟著忘掉。
+    func testDeletingFileForgetsMemory() throws {
+        let lm = makeLM()
+        let url = try temporaryMemoryFile()
+        let memory = UserModel(lm: lm, fileURL: url)
+        let session = InputSession(lm: lm, userModel: memory)
+        pick(session, "妳")
+        memory.waitUntilSaved()
+        XCTAssertEqual(defaultChoice(session), "妳")
+        try FileManager.default.removeItem(at: url)
+        XCTAssertEqual(defaultChoice(session), "你", "刪掉記憶檔就跟著忘掉")
+        pick(session, "妳")
+        memory.waitUntilSaved()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "之後學到的照常存檔")
+    }
+
+    /// 自己寫出去的記憶檔不算「被別人換掉」：不會重讀，存檔還沒寫完時也不會遺失剛學到的。
+    func testOwnSaveIsNotTreatedAsReplacement() throws {
+        let lm = makeLM()
+        let url = try temporaryMemoryFile()
+        let memory = UserModel(lm: lm, fileURL: url)
+        let session = InputSession(lm: lm, userModel: memory)
+        pick(session, "妳")
+        XCTAssertEqual(defaultChoice(session), "妳", "存檔還在背景寫的時候")
+        memory.waitUntilSaved()
+        XCTAssertFalse(memory.refresh(), "寫完之後版本和自己寫的一樣")
+        XCTAssertEqual(defaultChoice(session), "妳")
+        let other = InputSession(lm: lm, userModel: UserModel(lm: lm, fileURL: url))
+        XCTAssertEqual(defaultChoice(other), "妳", "確實寫進檔案")
+    }
+
+    /// 壞掉的記憶檔（例如手動改到一半）在下次存檔前改名成 .corrupt 保留，不直接蓋掉。
+    func testCorruptFileIsKeptAside() throws {
+        let lm = makeLM()
+        let url = try temporaryMemoryFile()
+        try "{ 壞掉了".write(to: url, atomically: true, encoding: .utf8)
+        let memory = UserModel(lm: lm, fileURL: url)
+        let session = InputSession(lm: lm, userModel: memory)
+        XCTAssertEqual(defaultChoice(session), "你")
+        pick(session, "妳")
+        memory.waitUntilSaved()
+        XCTAssertEqual(try String(contentsOf: url.appendingPathExtension("corrupt"), encoding: .utf8), "{ 壞掉了")
+        let reloaded = InputSession(lm: lm, userModel: UserModel(lm: lm, fileURL: url))
+        XCTAssertEqual(defaultChoice(reloaded), "妳", "新的記憶檔是完整的")
+    }
+
+    /// 執行中記憶檔被換成壞檔：保留目前的記憶；下次存檔時才把壞檔改名保留。
+    func testCorruptReplacementKeepsCurrentMemory() throws {
+        let lm = makeLM()
+        let url = try temporaryMemoryFile()
+        let memory = UserModel(lm: lm, fileURL: url)
+        let session = InputSession(lm: lm, userModel: memory)
+        pick(session, "妳")
+        memory.waitUntilSaved()
+        try "not json".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertEqual(defaultChoice(session), "妳", "壞檔不會清掉目前的記憶")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.appendingPathExtension("corrupt").path), "還沒存檔前不動它")
+        pick(session, "你")
+        memory.waitUntilSaved()
+        XCTAssertEqual(try String(contentsOf: url.appendingPathExtension("corrupt"), encoding: .utf8), "not json")
+        XCTAssertEqual(defaultChoice(session), "你")
+        let reloaded = InputSession(lm: lm, userModel: UserModel(lm: lm, fileURL: url))
+        XCTAssertEqual(defaultChoice(reloaded), "你", "新檔同時有「妳」和「你」，平手看最近")
     }
 
     /// 舊版記憶檔（上下文記錄沒有讀音）要能照常使用並轉成新格式。
