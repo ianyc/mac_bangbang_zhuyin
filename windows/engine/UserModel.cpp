@@ -273,7 +273,9 @@ void UserModel::apply(const Change& change) {
 
     const std::string reading = readingText(change.key);
     const std::string text(lm_->words()[change.word]);
-    storedContextual_[std::string(lm_->words()[change.prev]) + "\t" + text + "\t" + reading] = Record{contextPick.count, contextPick.lastUsed};
+    // 接在數字、英文後面（不知道前文）的前一個詞不在詞表裡，檔案裡寫成 "<none>"。
+    const std::string prev(change.prev == LanguageModel::kNoContext ? LanguageModel::kNoContextText : lm_->words()[change.prev]);
+    storedContextual_[prev + "\t" + text + "\t" + reading] = Record{contextPick.count, contextPick.lastUsed};
     storedUnigram_[text + "\t" + reading] = Record{globalPick.count, globalPick.lastUsed};
 }
 
@@ -400,7 +402,8 @@ bool UserModel::parse(const std::string& data) {
         const auto& r = contextualRecords[i];
         const auto& parts = contextualParts[i];
         if (parts.count < 2) continue;
-        const auto p = idOf(parts.part[0]);
+        // "<none>"：接在數字、英文後面（不知道前文），不在詞表裡。
+        const auto p = parts.part[0] == LanguageModel::kNoContextText ? std::optional<WordId>(LanguageModel::kNoContext) : idOf(parts.part[0]);
         const auto w = idOf(parts.part[1]);
         if (!p || !w) continue;
         const Pick pick{std::min(kMaxCount, r.count), r.lastUsed};

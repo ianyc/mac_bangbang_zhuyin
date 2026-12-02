@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "Bopomofo.h"
@@ -47,6 +48,18 @@ struct WalkNode {
 
     friend bool operator==(const WalkNode&, const WalkNode&) = default;
 };
+
+/// 直接輸入的字元之後，下一個詞的上下文（同建模型時的切段規則，見 CorpusCounter.processDocument）：
+/// - 數字、英文字母（半形或全形）：不知道前文（kNoContext）。例如「10 歲」的「歲」不算句首，
+///   不然句首常見的「遂」會蓋過「歲」（2026-12-02 使用者回報）。
+/// - 半形空白：沿用它前面的情況（「3 月」）。
+/// - 其他（標點、全形空白、符號）：句子邊界。
+/// before 是這個字元之前的上下文（詞、句子邊界或 kNoContext）。
+WordId contextAfterLiteral(std::string_view text, WordId before);
+
+/// 選字結果裡，在 position 之前的上下文：剛好結束在那裡的詞，或依直接輸入的字元推得的邊界。
+/// position 在開頭、或落在某個詞中間時，是句子邊界。
+WordId contextAt(const std::vector<WalkNode>& walk, int position);
 
 /// 使用者手動選定的詞，重新選字時必須保留。
 struct Pin {

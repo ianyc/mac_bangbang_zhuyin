@@ -149,11 +149,7 @@ void Composition::freezeText(int position) {
 }
 
 WordId Composition::wordEnding(int position) const {
-    if (position <= 0) return LanguageModel::kBoundary;
-    for (const auto& node : walk_) {
-        if (node.end() == position) return node.word.value_or(LanguageModel::kBoundary);
-    }
-    return LanguageModel::kBoundary;
+    return contextAt(walk_, position);
 }
 
 std::string Composition::commitLeading(int maxTokens) {

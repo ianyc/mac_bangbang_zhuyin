@@ -132,6 +132,11 @@ public:
     /// 0 號詞是「句子邊界」，句首與標點之後都以它當前一個詞。
     static constexpr WordId kBoundary = 0;
     static constexpr std::string_view kBoundaryText = "<s>";
+    /// 「不知道前一個詞」：接在數字或英文後面時用，只看單詞機率（同建模型時「緊接在數字或英文後面的段落
+    /// 不算句子開頭」，見 CorpusCounter.processDocument）。不是詞表裡的詞，不能拿去查 words()；
+    /// 選字記憶的檔案裡寫成 kNoContextText。
+    static constexpr WordId kNoContext = 0xFFFFFFFFu;
+    static constexpr std::string_view kNoContextText = "<none>";
 
     struct Lookup {
         LexiconEntries entries;
@@ -190,15 +195,16 @@ public:
         return std::nullopt;
     }
 
-    /// log P(word | prev)
+    /// log P(word | prev)；prev 是 kNoContext 時是 log P(word)。
     float logProb(WordId prev, WordId word) const {
+        if (prev == kNoContext) return logUnigram_[word];
         if (const auto stored = storedBigram(prev, word)) return *stored;
         return logBackoff_[prev] + logUnigram_[word];
     }
 
     /// 前前一個詞是 prev2 時，word 的額外加分（隔詞搭配，例如「越 ＿ 越」）。
     float skip(WordId prev2, WordId word) const {
-        if (prev2 == kBoundary) return 0;
+        if (prev2 == kBoundary || prev2 == kNoContext) return 0;
         std::size_t lo = skipStart_[prev2];
         std::size_t hi = skipStart_[prev2 + 1];
         while (lo < hi) {

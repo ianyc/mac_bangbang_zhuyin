@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 #include <nlohmann/json.hpp>
 
@@ -111,6 +112,55 @@ TEST(RealModelTests, SpaceAndPunctuationStayInComposition) {
     EXPECT_EQ(session.markedText(), "，");
     EXPECT_EQ(session.handle(key(T::Enter)).commit, "，");
     EXPECT_EQ(session.handle(ch('a', true)).commit, "A") << "Shift+A 輸出半形 A";
+}
+
+/// 數字、英文後面不算句首（同建模型的規則）：「我今年10」接著打 ㄙㄨㄟˋ 是「歲」，不是句首常見的「遂」
+/// （2026-12-02 使用者回報「我今年10遂」）。候選字也是「歲」排第一；數字後面隔一個半形空白也一樣。
+TEST(RealModelTests, DigitsAreNotSentenceStart) {
+    REQUIRE_MODEL();
+    InputSession session(lm);
+    type(session, "ji3rup su06");  // 我今年
+    session.handle(KeyEvent::literal('1'));
+    session.handle(KeyEvent::literal('0'));
+    EXPECT_EQ(typeAndShow(session, "njo4"), "我今年10歲");
+    session.handle(key(T::Down));
+    EXPECT_EQ(session.candidateList()->items.front().text, "歲");
+
+    InputSession spaced(lm);
+    type(spaced, "ji3rup su06");
+    spaced.handle(KeyEvent::literal('1'));
+    spaced.handle(KeyEvent::literal('0'));
+    spaced.handle(KeyEvent::literal(' '));
+    EXPECT_EQ(typeAndShow(spaced, "njo4"), "我今年10 歲");
+}
+
+/// 數字後面的選字記在「不知道前文」那一格，檔案裡寫成 "<none>"；別的程式重新載入後，數字後面也照著選。
+TEST(RealModelTests, MemoryAfterDigits) {
+    REQUIRE_MODEL();
+    TempDir dir("bangbang-real-none");
+    const auto path = dir.path / "user-model.json";
+    UserModel memory(lm, path);
+    InputSession session(lm, &memory);
+    type(session, "ji3rup su06");
+    session.handle(KeyEvent::literal('1'));
+    session.handle(KeyEvent::literal('0'));
+    ASSERT_EQ(typeAndShow(session, "njo4"), "我今年10歲");
+    session.handle(key(T::Down));
+    pickNumber(session, indexOf(session.candidateList()->items, "碎"));
+    EXPECT_EQ(session.handle(key(T::Enter)).commit, "我今年10碎");
+
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    const auto json = nlohmann::json::parse(text.str());
+    EXPECT_TRUE(json["contextual"].contains("<none>\t碎\tㄙㄨㄟˋ")) << text.str();
+
+    UserModel other(lm, path);
+    InputSession again(lm, &other);
+    type(again, "ji3rup su06");
+    again.handle(KeyEvent::literal('1'));
+    again.handle(KeyEvent::literal('0'));
+    EXPECT_EQ(typeAndShow(again, "njo4"), "我今年10碎");
 }
 
 /// 「：」上按 ↓ 有「: ； ;」；把「『』」的前半改成「「」，後半自動變「」」。

@@ -4,12 +4,19 @@
 #include <limits>
 
 #include "Punctuation.h"
+#include "Utf8.h"
 
 namespace bangbang {
 
 namespace {
 
 constexpr float kLowest = -std::numeric_limits<float>::max();  // Swift 的 -Float.greatestFiniteMagnitude
+
+/// 同 CorpusCounter.isAlphanumeric：半形與全形的數字、英文字母。
+bool isAlphanumeric(char32_t c) {
+    return (c >= U'0' && c <= U'9') || (c >= U'A' && c <= U'Z') || (c >= U'a' && c <= U'z') || (c >= 0xFF10 && c <= 0xFF19) ||
+           (c >= 0xFF21 && c <= 0xFF3A) || (c >= 0xFF41 && c <= 0xFF5A);
+}
 
 /// 搜尋狀態：走到某節點、且前一個詞是 prevWord 時的最佳分數。
 struct State {
@@ -20,6 +27,23 @@ struct State {
 };
 
 }  // namespace
+
+WordId contextAfterLiteral(std::string_view text, WordId before) {
+    if (text == " ") return before == LanguageModel::kNoContext ? LanguageModel::kNoContext : LanguageModel::kBoundary;
+    std::size_t i = 0;
+    if (!text.empty() && isAlphanumeric(utf8::decode(text, i)) && i == text.size()) return LanguageModel::kNoContext;
+    return LanguageModel::kBoundary;
+}
+
+WordId contextAt(const std::vector<WalkNode>& walk, int position) {
+    WordId context = LanguageModel::kBoundary;
+    for (const auto& node : walk) {
+        if (node.end() > position) break;
+        context = node.word ? *node.word : contextAfterLiteral(node.text, context);
+        if (node.end() == position) return context;
+    }
+    return LanguageModel::kBoundary;
+}
 
 std::string Candidate::displayText() const {
     if (text == " ") return "半形空白";
@@ -58,7 +82,9 @@ std::vector<WalkNode> Decoder::decode(const std::vector<Token>& tokens, const st
     for (int j = 0; j < nodeCount; ++j) {
         const auto& node = nodes[j];
         if (node.start == 0) {
-            stateAt(j, 0) = State{score(node, keys, context, LanguageModel::kBoundary), context, -1, -1};
+            // 直接輸入的字元：狀態裡的 prevWord 存的是「它後面的詞」要用的上下文（見下面）。
+            const WordId prevWord = node.word ? context : contextAfterLiteral(*node.literal, context);
+            stateAt(j, 0) = State{score(node, keys, context, LanguageModel::kBoundary), prevWord, -1, -1};
             stateCount[j] = 1;
             continue;
         }
@@ -67,8 +93,8 @@ std::vector<WalkNode> Decoder::decode(const std::vector<Token>& tokens, const st
             const int m = endList[e];
             if (stateCount[m] == 0) continue;
             const auto& prevNode = nodes[m];
-            // 直接輸入的字元（標點、英文）視為句子邊界。
-            const WordId prevWord = prevNode.word.value_or(LanguageModel::kBoundary);
+            // 前一格是直接輸入的字元時，上下文記在它的狀態裡：標點之後是句子邊界，數字、英文之後不知道前文。
+            const WordId prevWord = prevNode.word ? *prevNode.word : stateAt(m, 0).prevWord;
             float bestScore = kLowest;
             int bestIndex = 0;
             for (int k = 0; k < stateCount[m]; ++k) {
@@ -83,12 +109,14 @@ std::vector<WalkNode> Decoder::decode(const std::vector<Token>& tokens, const st
             candidates.push_back(State{bestScore + score(node, keys, prevWord, LanguageModel::kBoundary), prevWord, m, bestIndex});
         }
         if (!node.word) {
-            // 標點之後重新開始，只需保留最好的一條（同分時取第一個，同 Swift 的 max(by:)）。
+            // 直接輸入的字元之後重新開始，只需保留最好的一條（同分時取第一個，同 Swift 的 max(by:)）。
+            // 狀態裡的 prevWord 改存「它後面的詞」要用的上下文。
             if (!candidates.empty()) {
                 State top = candidates.front();
                 for (std::size_t c = 1; c < candidates.size(); ++c) {
                     if (top.score < candidates[c].score) top = candidates[c];
                 }
+                top.prevWord = contextAfterLiteral(*node.literal, top.prevWord);
                 stateAt(j, 0) = top;
                 stateCount[j] = 1;
             }
@@ -254,14 +282,8 @@ std::vector<Candidate> Decoder::candidates(const std::vector<Token>& tokens, int
         const ReadingKey key(std::move(codes));
         const auto entries = lm_->entries(key);
         if (entries.empty()) continue;
-        // 前一個詞：選字結果中剛好結束在這個位置的詞；沒有的話是句子邊界。
-        WordId prev = LanguageModel::kBoundary;
-        for (auto it = walk.rbegin(); it != walk.rend(); ++it) {
-            if (it->end() <= span.start) {
-                if (it->end() == span.start) prev = it->word.value_or(LanguageModel::kBoundary);
-                break;
-            }
-        }
+        // 前一個詞：選字結果中剛好結束在這個位置的詞（直接輸入的字元依 contextAfterLiteral）；沒有的話是句子邊界。
+        const WordId prev = contextAt(walk, span.start);
         std::vector<std::pair<LexiconEntry, float>> ranked;
         ranked.reserve(entries.size());
         for (const auto e : entries) {

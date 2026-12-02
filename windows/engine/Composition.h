@@ -43,7 +43,8 @@ public:
     /// 把某一格的符號換成另一個符號（例如「：」換成「；」）。
     /// 換的是括號時，配對的另一半也一起換，例如把『』的前半改成「，後半自動變成」。
     void replaceLiteral(int index, const std::string& text);
-    /// 選字結果裡，結束在 position 的那個詞（作為下一個詞的上下文）。
+    /// 選字結果裡，結束在 position 的那個詞（作為下一個詞的上下文）。直接輸入的字元之後是句子邊界或
+    /// kNoContext（數字、英文之後），見 contextAt。
     WordId wordEnding(int position) const;
     /// 組字區太長時，把最前面的詞送出，回傳送出的文字。
     std::string commitLeading(int maxTokens);

@@ -416,6 +416,13 @@ windows/
   - 修正：建立失敗時改畫在 WIC 點陣圖上（Direct2D 軟體繪製），再用 `SetDIBitsToDevice` 貼到視窗。WIC 的 GUID 自己定義，不連結 windowscodecs.lib，一般程式不會多載入它。`testpad --time-candidates window bitmap` 強制走這條路，和原本的路徑截圖逐點比對完全相同（x64、x86）。
   - 使用者實測（2026-11-24）：裝上修正版、重新開機後，搜尋框的候選字正常顯示；偵錯記錄顯示走了點陣圖這條路。
   - 用安裝版跑 testpad 自動測試：x64、x86 各 48 項通過（x64 第一輪有 1 項失敗、沒記下是哪一項，重跑全部通過）。
+- **選字「笨笨的」**（2026-12-02 使用者回報）：「未啥」、「我今年10遂」、單打 ㄓㄣ 是「針」、單打 ㄘˊ 是「茲」。四個原因不同，詳見 `docs/MAC_TODO.md` 的背景說明：
+  - 「針」是使用者自己選過一次（記憶檔 `<s>\t針\tㄓㄣ`），設計如此。
+  - 「遂」：數字、英文後面被當成句首。**Windows 引擎已改**：直接輸入的字元之後的上下文和建模型時切段相同，數字、英文後面是「不知道前文」（`LanguageModel::kNoContext`，只用單詞機率），半形空白沿用前面的情況，其他是句子邊界（`contextAfterLiteral`／`contextAt`）。選字記憶在數字後面記成 `<none>` 那一格。
+    - 測試：新增 `DecoderContextTests` 兩項、`RealModelTests.DigitsAreNotSentenceStart`／`MemoryAfterDigits`，單元測試 x64／x86 各 92 項全部通過；三組評測的測試句沒有英數，結果完全不變（99.4%、81.7%、82.5%）。
+    - 使用者實測（2026-12-02）：「我今年10」接著打 ㄙㄨㄟˋ 是「歲」。用安裝版跑 testpad x64／x86 各 49 項通過。
+    - 限制：只在數字留在組字區裡時生效。數字已經送出、再開始新的組字區時，還是當句首；要看組字區前面已經送出的字，得讀文件內容，之後另外做。
+  - 「未啥」、「茲」：模型的問題（小麥詞庫少了「為啥 ㄨㄟˋ ㄕㄚˊ」；2,911 個破音字沒有讀音比例資料，罕用讀音用滿分）。新增 `data/extra-mappings.txt`，建模型的修正寫進 `docs/MAC_TODO.md` 第 4 項，在 Mac 上重建模型後複製過來。
   - 怎麼查到的：
     - 從外面用 `EnumWindows` 找不到搜尋框裡的候選窗（推測沉浸式程式的視窗不會列給一般程式），沙盒程式的 `OutputDebugString` 也收不到。
     - 所以加了偵錯記錄檔：程序的暫存資料夾裡有 `bangbang-debug.flag` 時，`debugLog`／`traceLog` 寫進同一個資料夾的 `bangbang-debug.log`（用法見 windows/README.md）。

@@ -264,6 +264,42 @@ TEST(EnglishModeTests, FullCompositionCommitsLeadingWords) {
 // MARK: - 拼注音時的 Backspace
 
 /// 刪掉最靠近游標的符號：ㄏㄨ 再打 ㄈ 變成 ㄈㄨ，Backspace 刪的是 ㄨ（使用者回報，2026-11-23；Mac 版刪 ㄈ）。
+/// 直接輸入的字元之後的上下文，和建模型時的切段規則相同（CorpusCounter.processDocument）：
+/// 數字、英文（半形或全形）之後不知道前文；半形空白沿用它前面的情況；其他都是句子邊界。
+TEST(DecoderContextTests, LiteralContextMatchesCorpusRule) {
+    using LM = LanguageModel;
+    const WordId word = 42;
+    EXPECT_EQ(contextAfterLiteral("1", word), LM::kNoContext);
+    EXPECT_EQ(contextAfterLiteral("a", LM::kBoundary), LM::kNoContext);
+    EXPECT_EQ(contextAfterLiteral("Z", word), LM::kNoContext);
+    EXPECT_EQ(contextAfterLiteral("５", word), LM::kNoContext) << "全形數字";
+    EXPECT_EQ(contextAfterLiteral("ｂ", word), LM::kNoContext) << "全形英文";
+    EXPECT_EQ(contextAfterLiteral(" ", LM::kNoContext), LM::kNoContext) << "數字後面的半形空白（「3 月」）";
+    EXPECT_EQ(contextAfterLiteral(" ", word), LM::kBoundary) << "中文後面的半形空白";
+    EXPECT_EQ(contextAfterLiteral(" ", LM::kBoundary), LM::kBoundary);
+    EXPECT_EQ(contextAfterLiteral("　", LM::kNoContext), LM::kBoundary) << "全形空白和建模型時一樣算切開";
+    EXPECT_EQ(contextAfterLiteral("，", LM::kNoContext), LM::kBoundary);
+    EXPECT_EQ(contextAfterLiteral("!", word), LM::kBoundary);
+    EXPECT_EQ(contextAfterLiteral("%", LM::kNoContext), LM::kBoundary) << "「10%的人」的「的」算句首";
+}
+
+/// 選字結果裡某個位置之前的上下文：詞本身，或依直接輸入的字元推得；落在詞中間或開頭是句子邊界。
+TEST(DecoderContextTests, ContextAtFollowsWalk) {
+    using LM = LanguageModel;
+    const std::vector<WalkNode> walk = {
+        {0, 2, WordId{7}, "今年"}, {2, 1, std::nullopt, "1"}, {3, 1, std::nullopt, "0"}, {4, 1, std::nullopt, " "},
+        {5, 1, WordId{9}, "歲"},   {6, 1, std::nullopt, "，"}, {7, 1, WordId{11}, "我"},
+    };
+    EXPECT_EQ(contextAt(walk, 0), LM::kBoundary);
+    EXPECT_EQ(contextAt(walk, 1), LM::kBoundary) << "落在「今年」中間";
+    EXPECT_EQ(contextAt(walk, 2), WordId{7});
+    EXPECT_EQ(contextAt(walk, 3), LM::kNoContext);
+    EXPECT_EQ(contextAt(walk, 5), LM::kNoContext) << "數字後面的半形空白";
+    EXPECT_EQ(contextAt(walk, 6), WordId{9});
+    EXPECT_EQ(contextAt(walk, 7), LM::kBoundary) << "標點之後";
+    EXPECT_EQ(contextAt(walk, 8), WordId{11});
+}
+
 TEST(BackspaceTests, DeletesComponentNearestTheCursor) {
     InputSession session(makeLM());
     type(session, "cjz");  // ㄏ ㄨ，再打 ㄈ 取代 ㄏ

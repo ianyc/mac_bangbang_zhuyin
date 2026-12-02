@@ -50,7 +50,7 @@ public:
     UserModel(std::shared_ptr<const LanguageModel> lm, std::optional<std::filesystem::path> file);
 
     float bonus(WordId prev, WordId word, const ReadingKey& key) override;
-    /// 記住這次的選字，並寫進記憶檔。
+    /// 記住這次的選字，並寫進記憶檔。prev 可以是 kNoContext（接在數字、英文後面），檔案裡寫成 "<none>"。
     void learn(WordId prev, WordId word, const ReadingKey& key, double time = now());
     /// 忘掉全部的選字（記憶檔也清空，其他程式下次組字時跟著忘掉）。
     void reset();
