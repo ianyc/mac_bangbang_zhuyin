@@ -20,6 +20,7 @@ public final class UserModel: ScoreAdjuster {
 
     /// 記憶檔格式。version 2 起，上下文記錄的鍵是「前一個詞\t詞\t讀音」；
     /// 舊格式（沒有 version）是「前一個詞\t詞」，載入時用單詞記錄補回讀音。
+    /// 前一個詞是句子邊界時寫成 "<s>"，接在數字、英文後面（不知道前文）時寫成 "<none>"。
     struct Stored: Codable {
         var version: Int?
         var contextual: [String: Record] = [:]
@@ -94,6 +95,7 @@ public final class UserModel: ScoreAdjuster {
         return b
     }
 
+    /// 記住這次的選字，並寫進記憶檔。prev 可以是 LanguageModel.noContext（接在數字、英文後面）。
     public func learn(prev: UInt32, word: UInt32, key: ReadingKey, at time: Double = Date().timeIntervalSince1970) {
         // 記憶檔被換掉或刪掉的話，先以檔案為準，再加上這次的選字。
         refresh()
@@ -104,8 +106,10 @@ public final class UserModel: ScoreAdjuster {
 
         let reading = UserModel.readingText(key)
         let text = lm.words[Int(word)]
+        // 接在數字、英文後面（不知道前文）的前一個詞不在詞表裡，檔案裡寫成 "<none>"。
+        let prevText = prev == LanguageModel.noContext ? LanguageModel.noContextText : lm.words[Int(prev)]
         stored.version = 2
-        stored.contextual["\(lm.words[Int(prev)])\t\(text)\t\(reading)"] = Record(count: contextPick.count, lastUsed: time)
+        stored.contextual["\(prevText)\t\(text)\t\(reading)"] = Record(count: contextPick.count, lastUsed: time)
         stored.unigram["\(text)\t\(reading)"] = Record(count: globalPick.count, lastUsed: time)
         save()
     }
@@ -222,7 +226,9 @@ public final class UserModel: ScoreAdjuster {
         }
         for (k, r) in decoded.contextual {
             let parts = k.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            guard parts.count >= 2, let p = wordIndex[parts[0]], let w = wordIndex[parts[1]] else { continue }
+            // "<none>"：接在數字、英文後面（不知道前文），不在詞表裡。
+            guard parts.count >= 2, let w = wordIndex[parts[1]],
+                  let p = parts[0] == LanguageModel.noContextText ? LanguageModel.noContext : wordIndex[parts[0]] else { continue }
             // 舊格式沒有讀音：用同一個詞的單詞記錄補上。
             let readings = parts.count == 3 ? [parts[2]] : readingsOfWord[parts[1]] ?? []
             for reading in readings {

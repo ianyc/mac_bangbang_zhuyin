@@ -21,6 +21,48 @@ public struct WalkNode: Equatable {
     public var end: Int { start + length }
 }
 
+/// 直接輸入的字元之後，下一個詞的上下文（同建模型時的切段規則，見 CorpusCounter.processDocument）：
+/// - 數字、英文字母（半形或全形）：不知道前文（noContext）。例如「10 歲」的「歲」不算句首，
+///   不然句首常見的「遂」會蓋過「歲」（2026-12-02 使用者回報）。
+/// - 半形空白：沿用它前面的情況（「3 月」）。
+/// - 其他（標點、全形空白、符號）：句子邊界。
+/// before 是這個字元之前的上下文（詞、句子邊界或 noContext）。
+func contextAfterLiteral(_ text: String, before: UInt32) -> UInt32 {
+    if text == " " { return before == LanguageModel.noContext ? LanguageModel.noContext : LanguageModel.boundary }
+    let scalars = text.unicodeScalars
+    if scalars.count == 1, isAlphanumeric(scalars.first!.value) { return LanguageModel.noContext }
+    return LanguageModel.boundary
+}
+
+/// 組字區開頭的上下文：只有一個音節（沒有其他字）時不知道前文，只看字頻；其他情況是句子邊界。
+/// 單打一個字常是插入或改字，不一定在句首。用句首的統計會選出維基條目開頭常見的字，
+/// 例如 ㄘˊ 是「雌」（雌魚、雌鳥）不是「詞」、ㄞˋ 是「艾」不是「愛」（2026-12-04 使用者決定改成看字頻）。
+/// 打第二個字之後，第一個字照舊以句首計算。
+func leadingContext(_ tokens: [Token]) -> UInt32 {
+    tokens.count == 1 && tokens[0].syllable != nil ? LanguageModel.noContext : LanguageModel.boundary
+}
+
+/// 選字結果裡，在 position 之前的上下文：剛好結束在那裡的詞，或依直接輸入的字元推得的邊界。
+/// position 是 0 時是 start（組字區開頭的上下文，見 leadingContext）；落在某個詞中間時是句子邊界。
+func contextAt(_ walk: [WalkNode], _ position: Int, start: UInt32 = LanguageModel.boundary) -> UInt32 {
+    if position == 0 { return start }
+    var context = start
+    for node in walk {
+        if node.end > position { break }
+        context = node.word ?? contextAfterLiteral(node.text, before: context)
+        if node.end == position { return context }
+    }
+    return LanguageModel.boundary
+}
+
+/// 同 CorpusCounter.isAlphanumeric：半形與全形的數字、英文字母。
+private func isAlphanumeric(_ c: UInt32) -> Bool {
+    switch c {
+    case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0xFF10...0xFF19, 0xFF21...0xFF3A, 0xFF41...0xFF5A: return true
+    default: return false
+    }
+}
+
 /// 使用者手動選定的詞，重新選字時必須保留。
 public struct Pin: Equatable {
     public var start: Int
@@ -94,6 +136,8 @@ public struct Decoder {
     }
 
     public func decode(_ tokens: [Token], pins: [Pin] = [], context: UInt32 = LanguageModel.boundary) -> [WalkNode] {
+        // 組字區只有一個音節時不知道前文（見 leadingContext）。
+        let context = context == LanguageModel.boundary ? leadingContext(tokens) : context
         let n = tokens.count
         guard n > 0 else { return [] }
         let nodes = buildLattice(tokens, pins: pins)
@@ -106,15 +150,17 @@ public struct Decoder {
         var candidates: [State] = []
         for (j, node) in nodes.enumerated() {
             if node.start == 0 {
+                // 直接輸入的字元：狀態裡的 prevWord 存的是「它後面的詞」要用的上下文（見下面）。
+                let prevWord = node.literal.map { contextAfterLiteral($0, before: context) } ?? context
                 states[j] = [State(score: score(node, prev: context, prev2: LanguageModel.boundary),
-                                   prevWord: context, backNode: -1, backState: -1)]
+                                   prevWord: prevWord, backNode: -1, backState: -1)]
                 continue
             }
             candidates.removeAll(keepingCapacity: true)
             for m in endsAt[node.start] where !states[m].isEmpty {
                 let prevNode = nodes[m]
-                // 直接輸入的字元（標點、英文）視為句子邊界。
-                let prevWord = prevNode.word ?? LanguageModel.boundary
+                // 前一格是直接輸入的字元時，上下文記在它的狀態裡：標點之後是句子邊界，數字、英文之後不知道前文。
+                let prevWord = prevNode.word ?? states[m][0].prevWord
                 var bestScore = -Float.greatestFiniteMagnitude
                 var bestIndex = 0
                 for (k, st) in states[m].enumerated() {
@@ -128,9 +174,13 @@ public struct Decoder {
                 candidates.append(State(score: bestScore + score(node, prev: prevWord, prev2: LanguageModel.boundary),
                                         prevWord: prevWord, backNode: Int32(m), backState: Int32(bestIndex)))
             }
-            if node.word == nil {
-                // 標點之後重新開始，只需保留最好的一條。
-                if let top = candidates.max(by: { $0.score < $1.score }) { states[j] = [top] }
+            if let literal = node.literal {
+                // 直接輸入的字元之後重新開始，只需保留最好的一條。
+                // 狀態裡的 prevWord 改存「它後面的詞」要用的上下文。
+                if var top = candidates.max(by: { $0.score < $1.score }) {
+                    top.prevWord = contextAfterLiteral(literal, before: top.prevWord)
+                    states[j] = [top]
+                }
             } else {
                 candidates.sort { $0.score > $1.score }
                 states[j] = Array(candidates.prefix(statesPerNode))
@@ -250,8 +300,9 @@ public struct Decoder {
             let key = ReadingKey(tokens[span.start..<(span.start + span.length)].compactMap { $0.syllable?.code })
             let entries = lm.entries(for: key)
             if entries.isEmpty { continue }
-            let prev = walk.last(where: { $0.end <= span.start }).flatMap { $0.end == span.start ? ($0.word ?? LanguageModel.boundary) : nil }
-                ?? LanguageModel.boundary
+            // 前一個詞：選字結果中剛好結束在這個位置的詞（直接輸入的字元依 contextAfterLiteral）；
+            // 開頭依 leadingContext；沒有的話是句子邊界。
+            let prev = contextAt(walk, span.start, start: leadingContext(tokens))
             let ranked = entries.map { e -> (LexiconEntry, Float) in
                 var s = lm.logProb(prev, e.word) + e.readingWeight
                 if let adjuster { s += adjuster.bonus(prev: prev, word: e.word, key: key) }

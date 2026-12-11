@@ -29,6 +29,11 @@ public final class LanguageModel {
     /// 0 號詞是「句子邊界」，句首與標點之後都以它當前一個詞。
     public static let boundary: UInt32 = 0
     public static let boundaryText = "<s>"
+    /// 「不知道前一個詞」：接在數字或英文後面時用，只看單詞機率（同建模型時「緊接在數字或英文後面的段落
+    /// 不算句子開頭」，見 CorpusCounter.processDocument）。不是詞表裡的詞，不能拿去查 words；
+    /// 選字記憶的檔案裡寫成 noContextText。
+    public static let noContext: UInt32 = 0xFFFF_FFFF
+    public static let noContextText = "<none>"
 
     private let storage: Storage
     public let words: WordTable
@@ -143,15 +148,16 @@ public final class LanguageModel {
         return nil
     }
 
-    /// log P(word | prev)
+    /// log P(word | prev)；prev 是 noContext 時是 log P(word)。
     public func logProb(_ prev: UInt32, _ word: UInt32) -> Float {
-        storedBigram(prev, word) ?? (logBackoff[Int(prev)] + logUnigram[Int(word)])
+        if prev == LanguageModel.noContext { return logUnigram[Int(word)] }
+        return storedBigram(prev, word) ?? (logBackoff[Int(prev)] + logUnigram[Int(word)])
     }
 
     /// 前前一個詞是 prev2 時，word 的額外加分。
     @inline(__always)
     public func skip(_ prev2: UInt32, _ word: UInt32) -> Float {
-        if prev2 == LanguageModel.boundary { return 0 }
+        if prev2 == LanguageModel.boundary || prev2 == LanguageModel.noContext { return 0 }
         var lo = Int(skipStart[Int(prev2)])
         var hi = Int(skipStart[Int(prev2) + 1])
         while lo < hi {

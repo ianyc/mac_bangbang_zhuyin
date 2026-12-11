@@ -16,15 +16,20 @@ struct SourceDictionary {
     var curatedWeights: [String: [Syllable: Double]] = [:]
     /// 不在 Big5 字集內的字（簡體字、罕用異體字）與 discouraged-chars.txt 列出的字，自動選字時大幅降低優先順序。
     var nonBig5Chars: Set<String> = []
+    /// 字在多字詞裡用各個讀音的證據：字 → [讀音: 所屬的詞的（小麥詞頻 + 1）加總]。
+    /// 只算詞庫與補充讀音表原本的讀音，不含 typedVariant 補的。用來估計沒有資料的破音字（見 ModelBuilder）。
+    var readingEvidence: [String: [Syllable: Double]] = [:]
 
-    init(directory: URL, curated: URL?, discouraged: URL? = nil) throws {
+    init(directory: URL, curated: URL?, discouraged: URL? = nil, extra: URL? = nil) throws {
         func lines(_ name: String) throws -> [Substring] {
             let text = try String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8)
             return text.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("#") }
         }
 
-        func add(_ word: String, _ reading: [Syllable]) {
-            guard word.count == reading.count else { return }
+        /// 回傳這個讀音是不是新加的。
+        @discardableResult
+        func add(_ word: String, _ reading: [Syllable]) -> Bool {
+            guard word.count == reading.count else { return false }
             let id: UInt32
             if let existing = wordIndex[word] {
                 id = existing
@@ -35,7 +40,9 @@ struct SourceDictionary {
                 readings.append([])
                 occurrences.append(0)
             }
-            if !readings[Int(id)].contains(reading) { readings[Int(id)].append(reading) }
+            guard !readings[Int(id)].contains(reading) else { return false }
+            readings[Int(id)].append(reading)
+            return true
         }
 
         // 單字：字 讀音 拼音 按鍵 編碼
@@ -52,15 +59,26 @@ struct SourceDictionary {
             if !char.isEmpty, !big5Chars.contains(char) { nonBig5Chars.insert(char) }
         }
         // 詞：詞 讀音1 讀音2 ...
-        var phrases: [(String, [Syllable])] = []
-        for line in try lines("BPMFMappings.txt") {
+        var phrases: [(word: String, reading: [Syllable])] = []
+        func parsePhrase(_ line: Substring) -> (word: String, reading: [Syllable])? {
             let parts = line.split(separator: " ")
-            guard parts.count >= 3 else { continue }
+            guard parts.count >= 3, parts[0].count == parts.count - 1 else { return nil }
             let syllables = parts.dropFirst().compactMap { Syllable($0) }
-            guard syllables.count == parts.count - 1 else { continue }
-            let word = String(parts[0])
-            add(word, syllables)
-            phrases.append((word, syllables))
+            return syllables.count == parts.count - 1 ? (String(parts[0]), syllables) : nil
+        }
+        for line in try lines("BPMFMappings.txt") {
+            if let p = parsePhrase(line), add(p.word, p.reading) { phrases.append(p) }
+        }
+        // 補充讀音表：格式同 BPMFMappings.txt，只增加讀音。這個檔案是手寫的，寫錯的行要說出來。
+        if let extra {
+            let text = try String(contentsOf: extra, encoding: .utf8)
+            for line in text.split(whereSeparator: \.isNewline) where !line.hasPrefix("#") {
+                guard let p = parsePhrase(line) else {
+                    info("補充讀音表有一行看不懂，略過：\(line)")
+                    continue
+                }
+                if add(p.word, p.reading) { phrases.append(p) } else { info("補充讀音表的讀音詞庫已經有了：\(line)") }
+            }
         }
 
         var counts: [String: Double] = [:]
@@ -78,6 +96,12 @@ struct SourceDictionary {
         }
         for (word, count) in counts {
             if let id = wordIndex[word] { occurrences[Int(id)] = max(0, count) }
+        }
+        for (word, reading) in phrases {
+            let weight = occurrences[Int(wordIndex[word]!)] + 1
+            for (ch, syllable) in zip(word, reading) {
+                readingEvidence[String(ch), default: [:]][syllable, default: 0] += weight
+            }
         }
 
         for (tier, name) in ["heterophony1.list", "heterophony2.list", "heterophony3.list"].enumerated() {

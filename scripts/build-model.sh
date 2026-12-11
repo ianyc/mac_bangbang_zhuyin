@@ -9,8 +9,8 @@ done
 swift build -c release --product bangbang-tool
 mkdir -p build
 .build/release/bangbang-tool build-lm --data data/mcbopomofo --weights data/reading-weights.txt \
-    --discouraged data/discouraged-chars.txt \
-    --out "$MODEL" --heldout build/heldout.txt $CORPUS_FILES
+    --discouraged data/discouraged-chars.txt --extra data/extra-mappings.txt \
+    --out "$MODEL" --heldout build/heldout.txt --reading-report build/reading-report.txt $CORPUS_FILES
 echo "== 日常用語測試"
 .build/release/bangbang-tool eval --lm "$MODEL" Tests/eval/sentences.txt --show 10
 echo "== 語料保留句測試"

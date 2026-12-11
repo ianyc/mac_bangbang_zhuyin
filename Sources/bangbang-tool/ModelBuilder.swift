@@ -9,6 +9,8 @@ struct ModelBuilder {
     var minBigramCount: UInt32 = 2
     /// 罕用讀音的機率上限（絕對值），避免「的(ㄉㄧˊ)」這類讀音蓋過真正常用的字。
     var rareReadingProbability = 1e-6
+    /// 沒有資料的破音字，最常見的讀音至少要有這麼多證據，才用詞庫的多字詞估計讀音比例。
+    var minReadingEvidence = 3.0
     /// 簡體字、罕用異體字的權重倍數。
     var nonBig5Penalty = 0.01
     /// 隔一個詞搭配：至少出現幾次、關聯強度（PMI）至少多少才收錄，以及加分的比例與上限。
@@ -108,7 +110,7 @@ struct ModelBuilder {
     }
 
     func baseReadingWeight(_ char: String, _ reading: Syllable, _ p: Double, _ dict: SourceDictionary) -> Double {
-        let rare = min(0.05, rareReadingProbability / p)
+        let rare = rareProbability(p)
         if let curated = dict.curatedWeights[char] {
             return curated[reading] ?? rare
         }
@@ -118,8 +120,60 @@ struct ModelBuilder {
             if tiers[2].contains(reading) { return max(0.25, rare) }
             return rare
         }
-        return 1
+        return estimatedReadingWeights(char, rare: rare, dict)?[reading] ?? 1
     }
+
+    /// 沒有資料（不在讀音比例表、也不在破音字順位表）的破音字：用詞庫裡含這個字的多字詞估計各讀音的權重，
+    /// 最常見的讀音是 1，其他依比例降低。不是破音字或證據太少時回傳 nil（所有讀音都當 1）。
+    /// 輕聲不拿來當最常見的讀音，否則「東西 ㄒㄧ˙」這種常見的輕聲詞會把「西 ㄒㄧ」單打的權重拉下來。
+    func estimatedReadingWeights(_ char: String, rare: Double, _ dict: SourceDictionary) -> [Syllable: Double]? {
+        guard dict.curatedWeights[char] == nil, dict.heterophony[char] == nil, let id = dict.wordIndex[char] else { return nil }
+        let readings = dict.readings[Int(id)].map { $0[0] }
+        guard readings.count > 1 else { return nil }
+        let evidence = dict.readingEvidence[char] ?? [:]
+        func count(_ s: Syllable) -> Double { evidence[s] ?? 0 }
+        let toned = readings.filter { $0.tone != 5 }
+        let top = (toned.isEmpty ? readings : toned).map(count).max()!
+        guard top >= minReadingEvidence else { return nil }
+        return Dictionary(uniqueKeysWithValues: readings.map { ($0, min(1, max((count($0) + 1) / (top + 1), rare))) })
+    }
+
+    /// 列出因為 estimatedReadingWeights 而有讀音權重不到 0.5 的字，依字頻排序，方便抽查。
+    func readingReport(dictionary dict: SourceDictionary, model lm: LanguageModel) -> String {
+        struct Row {
+            let char: String
+            let p: Double
+            let weights: [Syllable: Double]
+        }
+        var polyphones = 0
+        var estimated: [Row] = []
+        for (id, word) in dict.words.enumerated() where id > 0 && word.count == 1 && dict.readings[id].count > 1 {
+            guard dict.curatedWeights[word] == nil, dict.heterophony[word] == nil else { continue }
+            polyphones += 1
+            let p = exp(Double(lm.logUnigram[id]))
+            guard let weights = estimatedReadingWeights(word, rare: rareProbability(p), dict) else { continue }
+            estimated.append(Row(char: word, p: p, weights: weights))
+        }
+        let lowered = estimated.filter { $0.weights.values.contains { $0 < 0.5 } }.sorted { ($1.p, $0.char) < ($0.p, $1.char) }
+        var out = """
+        # 破音字讀音比例的自動估計（bangbang-tool build-lm 產生，規則見 docs/DESIGN_AND_PORTING.md 4.2 節）。
+        # 沒有資料的破音字 \(polyphones) 個，其中 \(estimated.count) 個有足夠的證據可以估計。
+        # 下面是估計後有讀音權重不到 0.5 的 \(lowered.count) 個，依字頻排序。
+        # 格式：字、字頻（每百萬詞）、各讀音「讀音=權重（證據）」，以 Tab 分隔。
+        # 估得不對的字，加到 data/reading-weights.txt 就會改用那裡的比例。
+
+        """
+        for row in lowered {
+            let columns = row.weights.sorted { ($1.value, $0.key.code) < ($0.value, $1.key.code) }.map { s, w in
+                "\(s)=\(String(format: "%.3g", w))（\(Int(dict.readingEvidence[row.char]?[s] ?? 0))）"
+            }
+            out += ([row.char, String(format: "%.2f", row.p * 1e6)] + columns).joined(separator: "\t") + "\n"
+        }
+        return out
+    }
+
+    /// 罕用讀音的權重。
+    private func rareProbability(_ p: Double) -> Double { min(0.05, rareReadingProbability / p) }
 }
 
 func info(_ message: String) {

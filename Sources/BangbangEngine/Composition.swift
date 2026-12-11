@@ -143,10 +143,10 @@ public final class Composition {
         }
     }
 
-    /// 選字結果裡，結束在 position 的那個詞（作為下一個詞的上下文）。
+    /// 選字結果裡，結束在 position 的那個詞（作為下一個詞的上下文）。直接輸入的字元之後是句子邊界或
+    /// noContext（數字、英文之後）；組字區只有一個音節時開頭也是 noContext。見 contextAt、leadingContext。
     public func wordEnding(at position: Int) -> UInt32 {
-        guard position > 0, let node = walk.first(where: { $0.end == position }) else { return LanguageModel.boundary }
-        return node.word ?? LanguageModel.boundary
+        contextAt(walk, position, start: leadingContext(tokens))
     }
 
     /// 組字區太長時，把最前面的詞送出，回傳送出的文字。

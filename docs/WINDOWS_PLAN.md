@@ -416,7 +416,7 @@ windows/
   - 修正：建立失敗時改畫在 WIC 點陣圖上（Direct2D 軟體繪製），再用 `SetDIBitsToDevice` 貼到視窗。WIC 的 GUID 自己定義，不連結 windowscodecs.lib，一般程式不會多載入它。`testpad --time-candidates window bitmap` 強制走這條路，和原本的路徑截圖逐點比對完全相同（x64、x86）。
   - 使用者實測（2026-11-24）：裝上修正版、重新開機後，搜尋框的候選字正常顯示；偵錯記錄顯示走了點陣圖這條路。
   - 用安裝版跑 testpad 自動測試：x64、x86 各 48 項通過（x64 第一輪有 1 項失敗、沒記下是哪一項，重跑全部通過）。
-- **選字「笨笨的」**（2026-12-02 使用者回報）：「未啥」、「我今年10遂」、單打 ㄓㄣ 是「針」、單打 ㄘˊ 是「茲」。四個原因不同，詳見 `docs/MAC_TODO.md` 的背景說明：
+- **選字「笨笨的」**（2026-12-02 使用者回報）：「未啥」、「我今年10遂」、單打 ㄓㄣ 是「針」、單打 ㄘˊ 是「茲」。四個原因不同，詳見 `docs/MAC_TODO.md` 的背景說明（Mac 版 2026-12-04 全部完成後已刪除，可從 git 歷史查看；結論在設計文件 4.2、4.3，Windows 還要做的事在 `docs/WINDOWS_TODO.md`）：
   - 「針」是使用者自己選過一次（記憶檔 `<s>\t針\tㄓㄣ`），設計如此。
   - 「遂」：數字、英文後面被當成句首。**Windows 引擎已改**：直接輸入的字元之後的上下文和建模型時切段相同，數字、英文後面是「不知道前文」（`LanguageModel::kNoContext`，只用單詞機率），半形空白沿用前面的情況，其他是句子邊界（`contextAfterLiteral`／`contextAt`）。選字記憶在數字後面記成 `<none>` 那一格。
     - 測試：新增 `DecoderContextTests` 兩項、`RealModelTests.DigitsAreNotSentenceStart`／`MemoryAfterDigits`，單元測試 x64／x86 各 92 項全部通過；三組評測的測試句沒有英數，結果完全不變（99.4%、81.7%、82.5%）。

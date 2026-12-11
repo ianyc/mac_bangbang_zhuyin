@@ -411,19 +411,24 @@ final class InputSessionTests: XCTestCase {
 /// 選字記憶：同一格選最多次的勝出，平手看最近一次，每個字詞最多累計 3 次。
 final class UserModelTests: XCTestCase {
     /// 打 ㄋㄧˇ、用 ↓ 選指定的字、按 Enter 送出，回傳送出的文字。
+    /// 單打一個音節是「不知道前文」那一格（見 leadingContext）；atSentenceStart 時先打「，」，測句首那一格。
     @discardableResult
-    private func pick(_ session: InputSession, _ text: String) -> String {
+    private func pick(_ session: InputSession, _ text: String, atSentenceStart: Bool = false) -> String {
+        if atSentenceStart { _ = session.handle(.option(",")) }
         type(session, "su3")
         session.handle(.down)
         let index = session.candidateList!.items.firstIndex { $0.text == text }!
         session.handle(.character(Character(String(index + 1)), shift: false))
-        return session.handle(.enter).commit
+        let commit = session.handle(.enter).commit
+        return atSentenceStart ? String(commit.dropFirst()) : commit
     }
 
     /// 不選字、直接打 ㄋㄧˇ 時預設出現的字。
-    private func defaultChoice(_ session: InputSession) -> String {
+    private func defaultChoice(_ session: InputSession, atSentenceStart: Bool = false) -> String {
+        if atSentenceStart { _ = session.handle(.option(",")) }
         type(session, "su3")
-        return session.handle(.enter).commit
+        let commit = session.handle(.enter).commit
+        return atSentenceStart ? String(commit.dropFirst()) : commit
     }
 
     private func makeSession(_ lm: LanguageModel = makeLM()) -> InputSession {
@@ -475,9 +480,44 @@ final class UserModelTests: XCTestCase {
     /// 不同的前一個詞是不同的格，互不影響。
     func testContextsAreSeparate() {
         let session = makeSession()
-        pick(session, "妳")  // 句首選「妳」
+        pick(session, "妳")  // 單打選「妳」
         type(session, "cl3su3")  // 「好」後面的 ㄋㄧˇ
         XCTAssertEqual(session.markedText, "好你")
+    }
+
+    /// 數字後面的選字記在「不知道前文」那一格，檔案裡寫成 "<none>"；重新載入後照著選，和句首互不影響。
+    func testMemoryAfterDigits() throws {
+        let lm = makeLM()
+        let url = try temporaryMemoryFile()
+        let memory = UserModel(lm: lm, fileURL: url)
+        let session = InputSession(lm: lm, userModel: memory)
+        func typeAfterDigit(_ session: InputSession) {
+            type(session, "cl3")          // 好
+            _ = session.handle(.numpad("1"))
+            type(session, "su3")          // ㄋㄧˇ
+        }
+        typeAfterDigit(session)
+        XCTAssertEqual(session.markedText, "好1你")
+        _ = session.handle(.down)
+        let index = session.candidateList!.items.firstIndex { $0.text == "妳" }!
+        _ = session.handle(.character(Character(String(index + 1)), shift: false))
+        XCTAssertEqual(session.handle(.enter).commit, "好1妳")
+        memory.waitUntilSaved()
+        func contextualKeys() throws -> Set<String> {
+            let json = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+            return Set((json["contextual"] as! [String: Any]).keys)
+        }
+        XCTAssertEqual(try contextualKeys(), ["<none>\t妳\tㄋㄧˇ"])
+
+        let reloadedMemory = UserModel(lm: lm, fileURL: url)
+        let reloaded = InputSession(lm: lm, userModel: reloadedMemory)
+        typeAfterDigit(reloaded)
+        XCTAssertEqual(reloaded.handle(.enter).commit, "好1妳", "重新載入後，數字後面照著選")
+        XCTAssertEqual(defaultChoice(reloaded), "妳", "單打一個音也是不知道前文，和數字後面同一格")
+        XCTAssertEqual(defaultChoice(reloaded, atSentenceStart: true), "你", "句首是另一格")
+        pick(reloaded, "你", atSentenceStart: true)
+        reloadedMemory.waitUntilSaved()
+        XCTAssertEqual(try contextualKeys(), ["<none>\t妳\tㄋㄧˇ", "<s>\t你\tㄋㄧˇ"], "再存檔時原有的記錄還在")
     }
 
     // MARK: - 記憶檔（比照 Windows 版）
@@ -490,8 +530,8 @@ final class UserModelTests: XCTestCase {
         return dir.appendingPathComponent("user-model.json")
     }
 
-    /// 另一台電腦的記憶檔：句首選過「妳」。
-    private let otherMacMemory = #"{"version":2,"contextual":{"<s>\t妳\tㄋㄧˇ":{"count":1,"lastUsed":1}},"unigram":{"妳\tㄋㄧˇ":{"count":1,"lastUsed":1}}}"#
+    /// 另一台電腦的記憶檔：單打 ㄋㄧˇ 選過「妳」（不知道前文那一格）。
+    private let otherMacMemory = #"{"version":2,"contextual":{"<none>\t妳\tㄋㄧˇ":{"count":1,"lastUsed":1}},"unigram":{"妳\tㄋㄧˇ":{"count":1,"lastUsed":1}}}"#
 
     /// 記憶檔被換掉（例如從另一台電腦複製過來）時，下次組字前重新載入，不用重新啟動輸入法。
     func testReloadsWhenFileIsReplaced() throws {
@@ -576,11 +616,11 @@ final class UserModelTests: XCTestCase {
         let old = #"{"contextual":{"<s>\t妳":{"count":5,"lastUsed":1}},"unigram":{"妳\tㄋㄧˇ":{"count":5,"lastUsed":1}}}"#
         try old.write(to: url, atomically: true, encoding: .utf8)
         let session = InputSession(lm: lm, userModel: UserModel(lm: lm, fileURL: url))
-        XCTAssertEqual(defaultChoice(session), "妳")
-        pick(session, "你")
-        pick(session, "你")
-        pick(session, "你")  // 舊的 5 次以 3 次計，改選 3 次就換過來
-        XCTAssertEqual(defaultChoice(session), "你")
+        XCTAssertEqual(defaultChoice(session, atSentenceStart: true), "妳")
+        pick(session, "你", atSentenceStart: true)
+        pick(session, "你", atSentenceStart: true)
+        pick(session, "你", atSentenceStart: true)  // 舊的 5 次以 3 次計，改選 3 次就換過來
+        XCTAssertEqual(defaultChoice(session, atSentenceStart: true), "你")
     }
 }
 
@@ -622,6 +662,130 @@ final class DecoderTests: XCTestCase {
     }
 }
 
+/// 直接輸入的字元（標點、數字、英文、空白）之後的上下文，和建模型時的切段規則相同
+/// （CorpusCounter.processDocument）。前兩項照抄 Windows 版的 DecoderContextTests。
+final class DecoderContextTests: XCTestCase {
+    private let boundary = LanguageModel.boundary
+    private let noContext = LanguageModel.noContext
+
+    /// 數字、英文（半形或全形）之後不知道前文；半形空白沿用它前面的情況；其他都是句子邊界。
+    func testLiteralContextMatchesCorpusRule() {
+        let word: UInt32 = 42
+        XCTAssertEqual(contextAfterLiteral("1", before: word), noContext)
+        XCTAssertEqual(contextAfterLiteral("a", before: boundary), noContext)
+        XCTAssertEqual(contextAfterLiteral("Z", before: word), noContext)
+        XCTAssertEqual(contextAfterLiteral("５", before: word), noContext, "全形數字")
+        XCTAssertEqual(contextAfterLiteral("ｂ", before: word), noContext, "全形英文")
+        XCTAssertEqual(contextAfterLiteral(" ", before: noContext), noContext, "數字後面的半形空白（「3 月」）")
+        XCTAssertEqual(contextAfterLiteral(" ", before: word), boundary, "中文後面的半形空白")
+        XCTAssertEqual(contextAfterLiteral(" ", before: boundary), boundary)
+        XCTAssertEqual(contextAfterLiteral("\u{3000}", before: noContext), boundary, "全形空白和建模型時一樣算切開")
+        XCTAssertEqual(contextAfterLiteral("，", before: noContext), boundary)
+        XCTAssertEqual(contextAfterLiteral("!", before: word), boundary)
+        XCTAssertEqual(contextAfterLiteral("%", before: noContext), boundary, "「10%的人」的「的」算句首")
+    }
+
+    /// 選字結果裡某個位置之前的上下文：詞本身，或依直接輸入的字元推得；落在詞中間或開頭是句子邊界。
+    func testContextAtFollowsWalk() {
+        let walk = [
+            WalkNode(start: 0, length: 2, word: 7, text: "今年"), WalkNode(start: 2, length: 1, word: nil, text: "1"),
+            WalkNode(start: 3, length: 1, word: nil, text: "0"), WalkNode(start: 4, length: 1, word: nil, text: " "),
+            WalkNode(start: 5, length: 1, word: 9, text: "歲"), WalkNode(start: 6, length: 1, word: nil, text: "，"),
+            WalkNode(start: 7, length: 1, word: 11, text: "我"),
+        ]
+        XCTAssertEqual(contextAt(walk, 0), boundary)
+        XCTAssertEqual(contextAt(walk, 1), boundary, "落在「今年」中間")
+        XCTAssertEqual(contextAt(walk, 2), 7)
+        XCTAssertEqual(contextAt(walk, 3), noContext)
+        XCTAssertEqual(contextAt(walk, 5), noContext, "數字後面的半形空白")
+        XCTAssertEqual(contextAt(walk, 6), 9)
+        XCTAssertEqual(contextAt(walk, 7), boundary, "標點之後")
+        XCTAssertEqual(contextAt(walk, 8), 11)
+    }
+
+    /// 句首常見「越」、單獨看常見「月」：打「你」＋literals＋ㄩㄝˋ，看最後選哪一個。
+    private let sentenceStartLM = makeLM(bigrams: [("<s>", "越", -0.5)])
+
+    private func tokens(_ literals: String) -> [Token] {
+        [.syllable(Syllable("ㄋㄧˇ")!)] + literals.map { .literal(String($0)) } + [.syllable(Syllable("ㄩㄝˋ")!)]
+    }
+
+    private func choice(after literals: String) -> String {
+        Decoder(lm: sentenceStartLM).decode(tokens(literals)).last!.text
+    }
+
+    func testDigitsAndLettersAreNotSentenceStart() {
+        for literals in ["1", "10", "A", "iPhone", "５", "ｂ", "1 ", "1  ", "，1"] {
+            XCTAssertEqual(choice(after: literals), "月", "「\(literals)」後面不知道前文，只看單詞機率")
+        }
+        for literals in ["，", " ", "\u{3000}", "1%", "1，", "1\u{3000}", "1， "] {
+            XCTAssertEqual(choice(after: literals), "越", "「\(literals)」後面是句子邊界")
+        }
+        let decoder = Decoder(lm: sentenceStartLM)
+        let yue = Token.syllable(Syllable("ㄩㄝˋ")!)
+        XCTAssertEqual(decoder.decode([yue, .syllable(Syllable("ㄍㄥ")!)]).map(\.text), ["越", "更"], "句首")
+        XCTAssertEqual(decoder.decode([.literal("1"), yue]).map(\.text), ["1", "月"], "一開頭就是數字")
+        XCTAssertEqual(decoder.decode([.literal("1"), .literal(" "), yue]).map(\.text), ["1", " ", "月"])
+        XCTAssertEqual(decoder.decode([.literal(" "), yue]).map(\.text), [" ", "越"])
+    }
+
+    /// 組字區只有一個音節時不知道前文，只看字頻（2026-12-04）；打第二個字之後，第一個字照舊以句首計算。
+    /// 候選清單、學習用同一套規則：單打時的選字記在「不知道前文」那一格，和數字後面共用。
+    func testLoneSyllableUsesWordFrequency() {
+        let decoder = Decoder(lm: sentenceStartLM)
+        let yue = Token.syllable(Syllable("ㄩㄝˋ")!), geng = Token.syllable(Syllable("ㄍㄥ")!)
+        XCTAssertEqual(leadingContext([yue]), LanguageModel.noContext)
+        XCTAssertEqual(leadingContext([yue, geng]), LanguageModel.boundary)
+        XCTAssertEqual(leadingContext([.literal("，")]), LanguageModel.boundary)
+        XCTAssertEqual(leadingContext([]), LanguageModel.boundary)
+        XCTAssertEqual(decoder.decode([yue]).map(\.text), ["月"], "單打：看字頻")
+        XCTAssertEqual(decoder.candidates([yue], cursor: 1, walk: decoder.decode([yue])).map(\.text), ["月", "越"])
+        XCTAssertEqual(decoder.decode([yue, geng]).map(\.text), ["越", "更"], "打第二個字之後，第一個字以句首計算")
+        XCTAssertEqual(decoder.decode([.literal("，"), yue]).map(\.text), ["，", "越"], "標點後面是句首")
+
+        let session = InputSession(lm: sentenceStartLM, userModel: UserModel(lm: sentenceStartLM, fileURL: nil))
+        type(session, "m,4")
+        XCTAssertEqual(session.markedText, "月")
+        _ = session.handle(.down)
+        XCTAssertEqual(session.candidateList?.items.map(\.text), ["月", "越"])
+        _ = session.handle(.character("2", shift: false))
+        XCTAssertEqual(session.handle(.enter).commit, "越")
+        type(session, "m,4")
+        XCTAssertEqual(session.handle(.enter).commit, "越", "下次單打照著選")
+        type(session, "cl3")  // 好；組字區是空的時候，數字鍵盤直接送出
+        _ = session.handle(.numpad("1"))
+        type(session, "m,4")
+        XCTAssertEqual(session.handle(.enter).commit, "好1越", "數字後面也是不知道前文，同一格")
+        _ = session.handle(.option(","))
+        type(session, "m,4")
+        XCTAssertEqual(session.handle(.enter).commit, "，越", "句首本來就是「越」")
+    }
+
+    /// 候選清單用同一套上下文排序。
+    func testCandidatesUseTheSameContext() {
+        let decoder = Decoder(lm: sentenceStartLM)
+        func candidates(_ literals: String) -> [String] {
+            let t = tokens(literals)
+            return decoder.candidates(t, cursor: t.count, walk: decoder.decode(t)).map(\.text)
+        }
+        XCTAssertEqual(candidates("1"), ["月", "越"])
+        XCTAssertEqual(candidates("1 "), ["月", "越"])
+        XCTAssertEqual(candidates("，"), ["越", "月"])
+    }
+
+    /// 數字後面的詞不加隔詞搭配，也不會拿「不知道前文」去查表；後面的詞照常加。
+    func testSkipPairsAroundDigits() {
+        let lm = makeLM(skips: [("越", "越", 5)])
+        func decode(_ reading: String) -> String {
+            let parts = reading.split(separator: " ")
+            let t = parts.map { p in Syllable(p).map { Token.syllable($0) } ?? .literal(String(p)) }
+            return Decoder(lm: lm).decode(t).map(\.text).joined()
+        }
+        XCTAssertEqual(decode("ㄩㄝˋ 1 ㄩㄝˋ"), "月1月", "中間隔著數字不算搭配")
+        XCTAssertEqual(decode("1 ㄩㄝˋ ㄍㄥ ㄒㄧㄣ ㄩㄝˋ"), "1越更新越", "數字後面兩個詞之後，「越 ＿ 越」照常加分")
+    }
+}
+
 final class ModelFileTests: XCTestCase {
     func testWriteAndLoadRoundTrip() throws {
         let lm = makeLM(bigrams: [("越", "更新", -1), ("你", "好", -0.5)], skips: [("越", "越", 2)])
@@ -635,5 +799,105 @@ final class ModelFileTests: XCTestCase {
         XCTAssertEqual(loaded.logProb(1, 3), -0.5)
         XCTAssertEqual(loaded.logProb(6, 7), lm.logProb(6, 7))
         XCTAssertEqual(loaded.skip(5, 5), 2)
+    }
+}
+
+/// 用真正的模型檔（build/bangbang-v3.lm）跑的測試。模型檔不在 git 裡，找不到時略過。
+/// 照抄 windows/tests/RealModelTests.cpp 的同名項目。
+final class RealModelTests: XCTestCase {
+    private static let model: LanguageModel? = {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/bangbang-v3.lm")
+        return try? LanguageModel.load(from: url)
+    }()
+
+    private func requireModel() throws -> LanguageModel {
+        guard let lm = RealModelTests.model else { throw XCTSkip("找不到模型檔 build/bangbang-v3.lm，略過真模型測試") }
+        return lm
+    }
+
+    /// 打「我今年10」（數字用數字鍵盤），再接著打 keys，回傳組字區的文字。
+    private func typeAfterTen(_ session: InputSession, _ keys: String) -> String {
+        type(session, "ji3rup su06")
+        _ = session.handle(.numpad("1"))
+        _ = session.handle(.numpad("0"))
+        type(session, keys)
+        return session.markedText
+    }
+
+    /// 數字、英文後面不算句首（同建模型的規則）：「我今年10」接著打 ㄙㄨㄟˋ 是「歲」，不是句首常見的「遂」
+    /// （2026-12-02 使用者回報「我今年10遂」）。候選字也是「歲」排第一；數字後面隔一個半形空白也一樣。
+    func testDigitsAreNotSentenceStart() throws {
+        let lm = try requireModel()
+        let session = InputSession(lm: lm)
+        XCTAssertEqual(typeAfterTen(session, "njo4"), "我今年10歲")
+        _ = session.handle(.down)
+        XCTAssertEqual(session.candidateList?.items.first?.text, "歲")
+
+        let spaced = InputSession(lm: lm)
+        XCTAssertEqual(typeAfterTen(spaced, " njo4"), "我今年10 歲")
+    }
+
+    /// 數字後面的選字記在「不知道前文」那一格，檔案裡寫成 "<none>"；重新載入後，數字後面也照著選。
+    func testMemoryAfterDigits() throws {
+        let lm = try requireModel()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bangbang-real-none-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("user-model.json")
+        let memory = UserModel(lm: lm, fileURL: url)
+        let session = InputSession(lm: lm, userModel: memory)
+        XCTAssertEqual(typeAfterTen(session, "njo4"), "我今年10歲")
+        _ = session.handle(.down)
+        let index = session.candidateList!.items.firstIndex { $0.text == "碎" }!
+        _ = session.handle(.character(Character(String(index + 1)), shift: false))
+        XCTAssertEqual(session.handle(.enter).commit, "我今年10碎")
+
+        memory.waitUntilSaved()
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        XCTAssertNotNil((json["contextual"] as! [String: Any])["<none>\t碎\tㄙㄨㄟˋ"])
+
+        let again = InputSession(lm: lm, userModel: UserModel(lm: lm, fileURL: url))
+        XCTAssertEqual(typeAfterTen(again, "njo4"), "我今年10碎")
+    }
+
+    /// 單打一個音只看字頻（2026-12-04）：看句首的話會是「雌」「各」「舒」「艾」「遂」「好」。打第二個字之後照舊。
+    func testLoneSyllableUsesWordFrequency() throws {
+        let lm = try requireModel()
+        for (keys, expected) in [("h6", "詞"), ("ek4", "個"), ("gj ", "書"), ("94", "愛"), ("njo4", "歲"), ("cl4", "號")] {
+            let session = InputSession(lm: lm)
+            type(session, keys)
+            XCTAssertEqual(session.markedText, expected, keys)
+            _ = session.handle(.down)
+            XCTAssertEqual(session.candidateList?.items.first?.text, expected, keys)
+        }
+        let session = InputSession(lm: lm)
+        type(session, "ek4jo4")  // ㄍㄜˋ ㄨㄟˋ
+        XCTAssertEqual(session.markedText, "各位", "打第二個字之後照舊")
+    }
+
+    /// 補充讀音表（data/extra-mappings.txt）與破音字讀音比例的自動估計：重建模型後都要成立。
+    func testReadings() throws {
+        let lm = try requireModel()
+        func convert(_ reading: String) -> String {
+            Decoder(lm: lm).decode(Syllable.parseReading(reading)!.map { .syllable($0) }).map(\.text).joined()
+        }
+        func top(_ reading: String, _ n: Int) -> [String] {
+            lm.entries(for: ReadingKey(Syllable.parseReading(reading)!)).prefix(n).map { lm.words[Int($0.word)] }
+        }
+        XCTAssertEqual(convert("ㄨㄟˋ ㄕㄚˊ"), "為啥", "詞庫原本只有「ㄨㄟˊ ㄕㄚˊ」")
+        XCTAssertEqual(convert("ㄨㄟˊ ㄕㄚˊ"), "為啥", "原本的讀音還在")
+        XCTAssertEqual(top("ㄘˊ", 1), ["詞"])
+        XCTAssertEqual(convert("ㄘˊ"), "詞", "茲只有「龜茲」讀 ㄘˊ；單打一個音不看句首，所以也不是「雌魚」「雌鳥」的雌")
+        XCTAssertNotEqual(convert("ㄈㄤˇ"), "放")
+        XCTAssertFalse(top("ㄒㄧㄢˇ", 3).contains("洗"))
+        XCTAssertFalse(top("ㄒㄧㄢˋ", 3).contains("見"))
+        XCTAssertFalse(top("ㄙㄜˋ", 3).contains("圾"))
+        // 原本的主要讀音不受影響
+        XCTAssertEqual(top("ㄈㄤˋ", 1), ["放"])
+        XCTAssertTrue(top("ㄐㄧㄢˋ", 3).contains("見"))
+        XCTAssertTrue(top("ㄒㄧˇ", 3).contains("洗"))
+        XCTAssertEqual(convert("ㄌㄜˋ ㄙㄜˋ"), "垃圾")
     }
 }
