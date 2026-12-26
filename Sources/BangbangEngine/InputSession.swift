@@ -50,6 +50,11 @@ public final class InputSession {
     public let userModel: UserModel?
     public private(set) var composer = BopomofoComposer()
     public private(set) var candidateList: CandidateList?
+    /// 組字區前面、文件裡已經有的文字，給神經網路模型當前文（最後幾個字就夠）。
+    /// 這裡只記得自己剛送出的字；外殼讀得到文件內容時，在開始組字時換成真正的內容。
+    public var precedingText = ""
+    /// 模型的分數是照組字區的哪一版算的（Composition.revision）。
+    private var appliedRevision: Int?
     /// 組字區超過這個長度，就自動送出最前面的詞。
     /// 30 格比照 Windows 版（2026-11-26 使用者要求，原本是 20 格）。
     public var maxCompositionLength = 30
@@ -79,6 +84,24 @@ public final class InputSession {
         return item.start..<(item.start + item.length)
     }
 
+    /// 要交給神經網路模型算的內容。不用算時是 nil：沒有要選的字、已經算過，
+    /// 或只有一個音、前面也沒有字（沒有線索，只看字頻，見 leadingContext）。
+    public var modelInput: ModelInput? {
+        guard !composition.isEmpty, composition.revision != appliedRevision else { return nil }
+        let input = ModelInput(tokens: composition.tokens, pins: composition.pins, context: precedingText, words: lm.words)
+        let asks = input.cells.contains { if case .syllable = $0 { return true } else { return false } }
+        return asks && input.cells.count > 1 ? input : nil
+    }
+
+    /// 套用模型的結果，重新選字。組字區已經變了，或正在選候選字時不套用，回傳 false。
+    @discardableResult
+    public func apply(_ output: ModelOutput, for input: ModelInput) -> Bool {
+        guard candidateList == nil, input == modelInput else { return false }
+        composition.apply(CharacterScores(output, for: input))
+        appliedRevision = composition.revision
+        return true
+    }
+
     /// 送出所有組字（切換 App、切換輸入法時用）。
     public func commitAll() -> String {
         let text = composition.text
@@ -87,12 +110,28 @@ public final class InputSession {
     }
 
     public func reset() {
+        clearComposition()
+        precedingText = ""
+    }
+
+    private func clearComposition() {
         composer.clear()
         composition.clear()
         candidateList = nil
     }
 
     public func handle(_ key: KeyEvent) -> SessionOutput {
+        let output = process(key)
+        if output.handled {
+            precedingText = String((precedingText + output.commit).suffix(2 * ModelInput.contextLimit))
+        } else {
+            // 交給 App 的按鍵（方向鍵、換行、刪除…）會移動游標或改內容，不知道前面是什麼了。
+            precedingText = ""
+        }
+        return output
+    }
+
+    private func process(_ key: KeyEvent) -> SessionOutput {
         // 開始組字前，確認選字記憶檔沒被換掉（例如從另一台電腦複製過來）或刪掉。
         if !isComposing { userModel?.refresh() }
         if candidateList != nil {
@@ -116,7 +155,7 @@ public final class InputSession {
         case .enter:
             guard isComposing else { return .passThrough }
             let text = composition.text
-            reset()
+            clearComposition()
             return SessionOutput(handled: true, commit: text)
         case .backspace:
             if !composer.isEmpty {
@@ -135,7 +174,7 @@ public final class InputSession {
                 return .consumed
             }
             guard !composition.isEmpty else { return .passThrough }
-            reset()
+            clearComposition()
             return .consumed
         case .left, .right, .home, .end:
             guard isComposing else { return .passThrough }
@@ -256,10 +295,11 @@ public final class InputSession {
 
     private func choose(_ candidate: Candidate) {
         let wasAtEnd = composition.cursor == composition.count
+        let gap = composition.modelGap(candidate)
         composition.select(candidate)
         if let word = candidate.word {
             let key = ReadingKey(composition.tokens[candidate.start..<(candidate.start + candidate.length)].compactMap { $0.syllable?.code })
-            userModel?.learn(prev: composition.wordEnding(at: candidate.start), word: word, key: key)
+            userModel?.learn(prev: composition.wordEnding(at: candidate.start), word: word, key: key, modelGap: gap)
         }
         // 選完後游標移到這個詞後面，方便繼續往後修正。
         if !wasAtEnd { composition.moveCursor(to: candidate.start + candidate.length) }

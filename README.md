@@ -4,7 +4,7 @@
 
 macOS 內建的注音輸入法有幾個讓人不順手的地方：Shift + 字母會打出全形英文、要把游標移到字的後面才能選字、整句選字常常選錯。棒棒注音從選字引擎到輸入法外殼都是自己寫的，選字用的語言模型由大量台灣中文文章統計而來，全程在本機執行、不需要網路。
 
-- 版本：0.3.4
+- 版本：0.4.0
 - 系統需求：macOS 13 以上，Apple 晶片與 Intel 皆可
 - 鍵盤排列：標準大千
 
@@ -41,10 +41,26 @@ macOS 內建的注音輸入法有幾個讓人不順手的地方：Shift + 字母
 - 這個檔案被換掉（例如從 Windows 版複製過來）時，下次開始打字就會自動重新載入，不用重新啟動輸入法；**刪掉它就是清除記憶**，同樣立刻生效。
 - 記憶檔壞掉時（例如手動改到一半），下次學習前會把它改名成 `user-model.json.corrupt` 保留，不會直接蓋掉。
 
+### 神經網路模型（選用，只供自用）
+
+Apple 晶片的 Mac 可以另外裝一個自己訓練的神經網路模型，選字更準：
+
+| 整句全對 | 沒有模型 | 加模型 |
+|---|---|---|
+| 新聞 25,010 句 | 82.6% | **92.4%** |
+| PTT 20,000 句 | 81.7% | **89.6%** |
+
+- 這是看得到前文時的結果。看不到前文時（例如 App 不讓輸入法讀內容，又是剛開始打），新聞 90.8%、PTT 88.1%。
+- 每打完一個音就看整句和前文重新判斷，處理一個音約 15 毫秒，感覺不出來。
+- 你選過的字仍然優先：同樣的情況再打一次，一定照你上次選的。
+- 沒有裝、或是 Intel 的 Mac，選字和 0.3.4 完全相同。裝了之後，輸入法選單會顯示「神經網路模型：使用中」。
+- 模型是從 CKIP 的 BERT（GPL-3.0）接著訓練的，所以**只供自用**，不在 DMG 和 git 裡。安裝方法見[安裝神經網路模型](#安裝神經網路模型選用)。
+
 ### 隱私
 
 - 選字、記憶全部在本機完成，輸入法**不會連網**，也不會傳送任何打字內容。
-- 語料只在建立語言模型時使用，不會打包進輸入法。
+- 裝了神經網路模型時，開始打字會讀游標前面最多 32 個字當前文。只在記憶體裡使用，不會存下來。
+- 語料只在建立語言模型、訓練神經網路模型時使用，不會打包進輸入法。
 
 ---
 
@@ -80,6 +96,19 @@ scripts/install.sh
 這會建置並安裝到 `~/Library/Input Methods`，只有目前的使用者能用。之後改了程式，再跑一次就會換成新版。
 
 開發用的 Mac 不要再用 DMG 裝一份，否則系統裡會出現兩個棒棒注音。
+
+### 安裝神經網路模型（選用）
+
+只支援 Apple 晶片，模型要自己訓練：
+
+```bash
+scripts/train-neural.sh
+```
+
+- 會下載約 660 MB（PyTorch、CKIP 的模型），在 MacBook Air M5 上約訓練 9 小時，請接上電源。中斷了再執行一次，會接著訓練。
+- 做完會產生 `build/bangbang.nn`（188 MB）。再執行 `scripts/install.sh`，就會一起安裝到 `~/Library/Application Support/BangbangZhuyin/`。
+- 不想用的話，刪掉那個資料夾裡的 `bangbang.nn`，再登出、登入一次。
+- 選單顯示「無法載入」時，執行 `scripts/check-install.sh` 看原因；重新執行 `scripts/install.sh` 會再試一次。
 
 ---
 
@@ -122,7 +151,8 @@ scripts/install.sh
    - 台灣少用、不該被自動選中的字：`data/discouraged-chars.txt`。
 2. **語言模型**：把語料用詞庫斷詞後，統計每個詞出現的頻率、「前一個詞是什麼」（雙連詞），以及「隔一個詞」的搭配。結果存成約 90 MB 的模型檔。這是傳統的統計語言模型，不是神經網路，在一般 Mac 的 CPU 上約 45 秒就能建好。
 3. **整句搜尋**：打字時，對組字區裡所有可能的斷詞組合計算分數，挑出最高的一組，每次按鍵不到 1 毫秒。
-4. **省記憶體**：模型檔用 mmap 直接對應到記憶體、不複製，所有表格都用二分搜尋查詢。用到的部分由系統當成檔案快取管理，可隨時釋放，所以輸入法本身只佔約 13 MB。
+4. **省記憶體**：模型檔用 mmap 直接對應到記憶體、不複製，所有表格都用二分搜尋查詢。用到的部分由系統當成檔案快取管理，可隨時釋放，所以輸入法本身只佔約 15 MB。
+5. **神經網路模型**（選用）：把前文和整串注音一起交給 BERT 模型，算出每一格是哪個字的機率，加進整句搜尋的分數。用 GPU 計算，輸入法佔的記憶體變成約 42 MB。
 
 ### 正確率
 
@@ -132,7 +162,7 @@ scripts/install.sh
 | PTT／維基中未參與訓練的 8000 句，整句全對／逐字 | 62.9%／93.5% | 82.8%／97.3% |
 | 行政院新聞中未參與訓練的 8000 句，整句全對／逐字 | 57.9%／93.2% | 82.1%／97.3% |
 
-評測時「他／她／它」「台／臺」視為相同。
+評測時「他／她／它」「台／臺」視為相同。加上神經網路模型的正確率見[上面](#神經網路模型選用只供自用)，細節見[設計文件 5.5](docs/DESIGN_AND_PORTING.md)。
 
 ---
 
@@ -140,6 +170,7 @@ scripts/install.sh
 
 - 還沒有「自訂詞」功能，詞庫裡沒有的新詞（例如新的人名、專有名詞）沒辦法整個詞一起打出來。
 - 選字記憶沒有「全部清除」的選項；要整個重來，刪除 `~/Library/Application Support/BangbangZhuyin/user-model.json` 即可，下次打字時生效。
+- 裝了神經網路模型時，少數字會變差，例如「他說得對」變成「他說的對」、「血」打 ㄒㄩㄝˋ。選過一次就會記住。
 - 還沒有偏好設定畫面，例如候選字大小、每頁數量、橫式或直式候選窗。
 - 候選字視窗在部分 App（例如終端機類、Electron 類）的位置可能不準。
 - 快速連按 Caps Lock 時偶爾切換不過去，這是系統切換輸入方式的限制。
@@ -156,9 +187,10 @@ scripts/install.sh         # 建置並安裝到 ~/Library/Input Methods
 scripts/build.sh           # 只建置 App（UNIVERSAL=1 時編成 Apple 晶片與 Intel 通用版）
 scripts/make-dmg.sh        # 產生 build/BangbangZhuyin-<版本>.dmg
 scripts/build-model.sh     # 重建語言模型，並跑三組正確率評測
-scripts/check-install.sh   # 檢查安裝狀態（只讀不改）：裝在哪、有幾份、版本、是否在執行、選字記憶；加 --logs 另外列出最近的錯誤
+scripts/check-install.sh   # 檢查安裝狀態（只讀不改）：裝在哪、有幾份、版本、是否在執行、神經網路模型、選字記憶；加 --logs 另外列出最近的錯誤
+scripts/train-neural.sh    # 訓練神經網路模型（選用），並跑完整的評測
 scripts/download-corpus.sh # 下載語料到 corpus/（build-model.sh 會自動呼叫）
-swift test                 # 單元測試：按鍵行為、選字、符號、模型檔（有 build/bangbang-v3.lm 時也用真模型測）
+swift test                 # 單元測試：按鍵行為、選字、符號、模型檔（有 build/ 裡的模型檔時，也用真的模型測）
 ```
 
 發布新版本時，先修改 `Resources/Info.plist` 的 `CFBundleShortVersionString`（顯示的版本號）與 `CFBundleVersion`（內部編號），再執行 `scripts/make-dmg.sh`。
@@ -171,9 +203,16 @@ $T convert ㄩㄝˋ ㄍㄥ ㄒㄧㄣ ㄩㄝˋ ㄋㄢˊ ㄩㄥˋ     # 注音轉�
 $T lookup  ㄉㄜ˙                                # 查某讀音的候選字與分數
 $T score   越 更新 越 難 用                     # 某種斷詞的分數明細
 $T eval    Tests/eval/sentences.txt --timing    # 跑測試句；--timing 顯示整句選字花的時間
+$T nbest   Tests/eval/sentences.txt --count 10  # 每句列出前 10 名整句與分數（外部模型重新評分的實驗用）
 $T keys    "5j/ jp6<down><pick:聞><enter>"     # 模擬按鍵（大千鍵位），<pick:字> 選指定候選，
                                                 # <opt:,> 是 ⌥＋鍵、<shift:,> 是 Shift＋鍵、<num:1> 是數字鍵盤；
-                                                # 加 --memory <檔案> 可載入記憶檔（會寫入，請用副本）
+                                                # 加 --memory <檔案> 可載入記憶檔（會寫入，請用副本），
+                                                # 加 --model build/bangbang.nn 用神經網路模型、--context <文字> 指定前文
+$T reading --file Tests/eval/sentences.txt      # 整個測試檔轉成「句子 | 注音」
+$T merge   <測試檔> --context <前文檔>           # 神經網路模型併進整句選字後的正確率（測試檔見 scripts/train-neural.sh）
+$T words   <測試檔> --context <前文檔>           # 只打一個詞、用其他讀音打、單獨打成語的正確率
+$T simulate <測試檔> --context <前文檔>          # 模擬邊打邊改字，看選字記憶的效果
+$T typing  <測試檔> --context <前文檔>           # 模擬打字，量每個音的處理時間與記憶體
 $T tis                                          # 系統輸入方式裡的棒棒注音：是否註冊、啟用、使用中
 ```
 
@@ -191,13 +230,16 @@ Sources/BangbangEngine/      選字引擎（不依賴 AppKit，可單獨測試�
   Composition.swift          組字區：游標、插入刪除、手動選字
   InputSession.swift         按鍵狀態機、標點與符號候選
   UserModel.swift            記住使用者的選字
+  ModelInput.swift           交給神經網路模型的內容
+  ReadingLift.swift          神經網路模型沒看夠的讀音要少扣多少分
+Sources/BangbangNeural/      神經網路模型的推論（Apple 晶片的 GPU）
 Sources/BangbangZhuyin/      InputMethodKit 外殼：按鍵轉換、組字底線、候選字視窗
 Sources/bangbang-tool/       建模型、評測、除錯、註冊輸入法
 Tests/BangbangEngineTests/   單元測試
 Tests/eval/sentences.txt     日常用語選字測試句
 Resources/                   Info.plist、多語系名稱、DMG 安裝說明
 data/                        小麥注音詞庫快照、補充讀音、讀音比例、少用字清單
-scripts/                     建置、安裝、打包、下載語料
+scripts/                     建置、安裝、打包、下載語料；neural/ 是神經網路模型的訓練程式
 corpus/                      下載的語料（不納入 git）
 build/                       模型、App、DMG（不納入 git）
 ```
@@ -225,6 +267,13 @@ scripts/install.sh
 ---
 
 ## 版本紀錄
+
+### 0.4.0（2026-12-24）
+
+- 可以另外裝自己訓練的神經網路模型（選用、只供自用、限 Apple 晶片），整句正確率：新聞 82.6% → 92.4%、PTT 81.7% → 89.6%。沒有裝的話，選字和 0.3.4 相同。
+- 裝了模型時，會看輸入框裡游標前面的字來選字；單打一個音而前面有字時，也會看前文。
+- 選字記憶多記一項「選字當時模型有多不同意」，讓選過的字不會被模型蓋過。舊的記憶照用，少數可能要再選一次。
+- 輸入法選單顯示神經網路模型的狀態，`scripts/check-install.sh` 也會檢查。
 
 ### 0.3.4（2026-12-02）
 
@@ -289,7 +338,8 @@ scripts/install.sh
 ## 授權與資料來源
 
 - 詞庫：[小麥注音 McBopomofo](https://github.com/openvanilla/McBopomofo)（MIT），授權聲明隨輸入法附上（`McBopomofo-LICENSE.txt`）。
-- 語料（只用來統計詞頻，不打包進輸入法）：
+- 神經網路模型（選用）：從 [CKIP 的 BERT](https://huggingface.co/ckiplab/bert-base-chinese)（GPL-3.0）接著訓練，只供自用，不散布。
+- 語料（用來統計詞頻、訓練神經網路模型，不打包進輸入法）：
   - [PTT-pretrain-zhtw](https://huggingface.co/datasets/yuhuanstudio/PTT-pretrain-zhtw)（Apache-2.0）
   - [wikipedia-zh-tw](https://huggingface.co/datasets/yuhuanstudio/wikipedia-zh-tw)（CC BY-SA 4.0）
   - [行政院即時新聞](https://www.ey.gov.tw/opendata/BF42D887A7B414E2/154)（政府資料開放授權條款）

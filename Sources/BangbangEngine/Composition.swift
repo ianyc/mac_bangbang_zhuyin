@@ -8,6 +8,10 @@ public final class Composition {
     public private(set) var cursor = 0
     public private(set) var pins: [Pin] = []
     public private(set) var walk: [WalkNode] = []
+    /// 神經網路模型對每一格的分數；沒有模型時是 nil，剛打進來、還沒算到的格是空的。
+    public private(set) var scores: CharacterScores?
+    /// 內容（含釘選）每改一次就加一，用來判斷 scores 是不是照現在的內容算的。
+    public private(set) var revision = 0
 
     public init(decoder: Decoder) {
         self.decoder = decoder
@@ -21,12 +25,17 @@ public final class Composition {
     public var textBeforeCursor: String { String(text.prefix(cursor)) }
     public var textAfterCursor: String { String(text.dropFirst(cursor)) }
 
-    public func insert(_ token: Token) {
+    public func insert(_ token: Token) { insert([token]) }
+
+    /// 一次放進好幾格（開發工具用）。
+    public func insert(_ new: [Token]) {
         // 插入點落在某個釘選詞中間時，該釘選失效。
         pins.removeAll { $0.start < cursor && cursor < $0.end }
-        for i in pins.indices where pins[i].start >= cursor { pins[i].start += 1 }
-        tokens.insert(token, at: cursor)
-        cursor += 1
+        for i in pins.indices where pins[i].start >= cursor { pins[i].start += new.count }
+        tokens.insert(contentsOf: new, at: cursor)
+        // 其他格沿用上次的分數，等模型算完再換（見 apply），畫面上的字才不會跳來跳去。
+        scores?.insertEmpty(new.count, at: cursor)
+        cursor += new.count
         rewalk()
     }
 
@@ -51,6 +60,7 @@ public final class Composition {
         pins.removeAll { $0.start <= index && index < $0.end }
         for i in pins.indices where pins[i].start > index { pins[i].start -= 1 }
         tokens.remove(at: index)
+        scores?.remove(at: index)
     }
 
     @discardableResult
@@ -65,10 +75,24 @@ public final class Composition {
         cursor = 0
         pins = []
         walk = []
+        scores = nil
+        revision += 1
+    }
+
+    /// 換成模型剛算好的分數，重新選字。
+    public func apply(_ scores: CharacterScores) {
+        precondition(scores.cells.count == tokens.count)
+        self.scores = scores
+        walk = decoder.decode(tokens, pins: pins, scores: scores)
+    }
+
+    /// 模型給這個候選詞的分數，比最好的少多少；沒有模型的分數時是 nil。
+    func modelGap(_ candidate: Candidate) -> Float? {
+        scores.flatMap { decoder.modelGap(candidate, in: tokens, scores: $0) }
     }
 
     public func candidates() -> [Candidate] {
-        decoder.candidates(tokens, cursor: cursor, walk: walk)
+        decoder.candidates(tokens, cursor: cursor, walk: walk, scores: scores)
     }
 
     /// 手動選字：把這個詞釘在該位置，再重新計算整句。
@@ -163,7 +187,9 @@ public final class Composition {
         return committed
     }
 
-    public func rewalk() {
-        walk = decoder.decode(tokens, pins: pins)
+    /// 內容改變後重新選字。
+    private func rewalk() {
+        revision += 1
+        walk = decoder.decode(tokens, pins: pins, scores: scores)
     }
 }

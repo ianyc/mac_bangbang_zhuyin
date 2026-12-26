@@ -88,6 +88,25 @@ for pid in $pids; do
 done
 (( ${#pids} > 1 )) && warn "有 ${#pids} 份同時在執行：只有一份連得上系統，可能打不了字。登出再登入最保險"
 
+# ---------------------------------------------------------------- 神經網路模型
+print "\n== 神經網路模型（自用，沒有也能打字）"
+if [[ -f $NEURAL_INSTALLED ]]; then
+    note=""
+    [[ -f $NEURAL_MODEL ]] && { cmp -s "$NEURAL_MODEL" "$NEURAL_INSTALLED" && note="，和 build/ 的相同" || note="，和 build/ 的不同"; }
+    print "  $NEURAL_INSTALLED"
+    print "    $(( $(stat -f '%z' "$NEURAL_INSTALLED") / 1048576 )) MB$note"
+    [[ -f $NEURAL_INSTALLED.loading ]] && warn "載入模型時當掉過：連續兩次就會停用，改用語言模型選字。重新執行 scripts/install.sh 會再試一次"
+    for pid in $pids; do
+        if lsof -p $pid 2>/dev/null | grep -q '/bangbang\.nn$'; then
+            print "    pid $pid 已載入"
+        else
+            warn "執行中的程式（pid $pid）沒有載入模型：切到別的輸入法再切回來，或登出再登入"
+        fi
+    done
+else
+    print "  沒有安裝：只用語言模型選字"
+fi
+
 # ---------------------------------------------------------------- 選字記憶
 print "\n== 選字記憶"
 memory="$SUPPORT/BangbangZhuyin/user-model.json"

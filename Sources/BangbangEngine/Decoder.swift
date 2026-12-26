@@ -98,7 +98,84 @@ public struct Candidate: Equatable {
 
 /// 讓使用者習慣影響選字的介面（見 UserModel）。
 public protocol ScoreAdjuster: AnyObject {
-    func bonus(prev: UInt32, word: UInt32, key: ReadingKey) -> Float
+    /// modelGap：神經網路模型給這個詞的分數，比最好的少多少（CharacterScores.gap）；沒有模型時是 0。
+    func bonus(prev: UInt32, word: UInt32, key: ReadingKey, modelGap: Float) -> Float
+}
+
+/// 神經網路模型的看法：組字區每一格是某個字的分數（對數機率 × 權重），整句選字時加到詞的分數上。
+public struct CharacterScores {
+    /// 模型分數的權重，在開發組上挑的（設計文件 5.5）。
+    public static let modelWeight: Float = 2
+    /// 這麼多字以上的詞，模型不扣分：四個音都和詞庫裡的詞相同，幾乎不會是巧合。單獨打成語時沒有前後文，
+    /// 模型常常認不出來，「一元復始」會變成「議員復駛」。
+    static let trustedLength = 4
+
+    private let weight: Float
+    /// cells[格][字的 Unicode 碼]。空的表示模型沒有意見（標點、已經選定的字、還沒算到的格），怎麼選都不加減分。
+    public private(set) var cells: [[UInt32: Float]]
+    /// 每一格最高的分數；空的格是 0。
+    private var best: [Float]
+    /// 那一格有清單、但是沒列出的字的分數。
+    public var missing: Float
+
+    public init(cells: [[UInt32: Float]], missing: Float, weight: Float = CharacterScores.modelWeight) {
+        self.cells = cells
+        self.missing = missing
+        self.weight = weight
+        best = cells.map { $0.values.max() ?? 0 }
+    }
+
+    /// 模型的輸出換成組字區每一格的分數。
+    public init(_ output: ModelOutput, for input: ModelInput, weight: Float = CharacterScores.modelWeight) {
+        var missing = -10 * weight
+        let cells = input.positions.map { position in
+            var table: [UInt32: Float] = [:]
+            for (scalar, logProb) in output[position] {
+                table[scalar] = logProb * weight
+                missing = min(missing, logProb * weight)
+            }
+            return table
+        }
+        self.init(cells: cells, missing: missing, weight: weight)
+    }
+
+    /// 在 position 放進 count 格還沒算到的。
+    mutating func insertEmpty(_ count: Int, at position: Int) {
+        cells.insert(contentsOf: repeatElement([:], count: count), at: position)
+        best.insert(contentsOf: repeatElement(0, count: count), at: position)
+    }
+
+    mutating func remove(at position: Int) {
+        cells.remove(at: position)
+        best.remove(at: position)
+    }
+
+    /// 模型給這個詞的分數，比這幾格各選最好的字少多少（0 以上）。
+    func gap(_ total: Float, at start: Int, length: Int) -> Float {
+        var top: Float = 0
+        for i in start..<min(start + length, best.count) { top += best[i] }
+        return top - total
+    }
+
+    /// 從第 start 格開始放這個詞的分數；complete 是 false 表示裡面有沒列出的字。
+    /// lift 是這個讀音每個字最多少扣多少（對數機率，見 ReadingLift）；再怎麼少扣，也不會高過那一格最好的字。
+    func score(_ word: Int, at start: Int, length: Int, in words: WordTable, lift: Float) -> (total: Float, complete: Bool) {
+        let allowance = length >= CharacterScores.trustedLength ? .infinity : lift * weight
+        var total: Float = 0
+        var complete = true
+        var position = start
+        words.forEachScalar(word) { scalar in
+            defer { position += 1 }
+            guard position < cells.count, !cells[position].isEmpty else {
+                complete = false
+                return
+            }
+            let listed = cells[position][scalar]
+            if listed == nil { complete = false }
+            total += min((listed ?? missing) + allowance, best[position])
+        }
+        return (total, complete)
+    }
 }
 
 /// 整句選字：在所有可能的斷詞組合中，找出語言模型分數最高的一條路徑（Viterbi）。
@@ -121,6 +198,8 @@ public struct Decoder {
         let literal: String?
         let key: ReadingKey?
         let weight: Float
+        /// 神經網路模型給這個詞的分數，比最好的少多少（CharacterScores.gap）。
+        var modelGap: Float = 0
         var end: Int { start + length }
     }
 
@@ -135,12 +214,14 @@ public struct Decoder {
         var backState: Int32
     }
 
-    public func decode(_ tokens: [Token], pins: [Pin] = [], context: UInt32 = LanguageModel.boundary) -> [WalkNode] {
+    /// scores：神經網路模型的分數，沒有的話只用語言模型。
+    public func decode(_ tokens: [Token], pins: [Pin] = [], context: UInt32 = LanguageModel.boundary,
+                       scores: CharacterScores? = nil) -> [WalkNode] {
         // 組字區只有一個音節時不知道前文（見 leadingContext）。
         let context = context == LanguageModel.boundary ? leadingContext(tokens) : context
         let n = tokens.count
         guard n > 0 else { return [] }
-        let nodes = buildLattice(tokens, pins: pins)
+        let nodes = buildLattice(tokens, pins: pins, scores: scores)
         var endsAt = [[Int]](repeating: [], count: n + 1)
         for (i, node) in nodes.enumerated() { endsAt[node.end].append(i) }
 
@@ -212,15 +293,16 @@ public struct Decoder {
         }
     }
 
-    private func score(_ node: LatticeNode, prev: UInt32, prev2: UInt32) -> Float {
+    func score(_ node: LatticeNode, prev: UInt32, prev2: UInt32) -> Float {
         guard let word = node.word, let key = node.key else { return 0 }
         var s = lm.logProb(prev, word) + node.weight + lm.skip(prev2, word)
-        if let adjuster { s += adjuster.bonus(prev: prev, word: word, key: key) }
+        if let adjuster { s += adjuster.bonus(prev: prev, word: word, key: key, modelGap: node.modelGap) }
         return s
     }
 
-    func buildLattice(_ tokens: [Token], pins: [Pin]) -> [LatticeNode] {
+    func buildLattice(_ tokens: [Token], pins: [Pin], scores: CharacterScores? = nil) -> [LatticeNode] {
         let n = tokens.count
+        let lift = scores == nil ? [] : lm.readingLift
         var nodes: [LatticeNode] = []
         func allowed(_ start: Int, _ length: Int, _ word: UInt32?) -> Bool {
             for p in pins where start < p.end && p.start < start + length {
@@ -245,16 +327,30 @@ public struct Decoder {
                 }
                 let beam = len == 1 ? singleCharBeam : phraseBeam
                 var taken = 0
-                for e in entries where taken < beam {
-                    guard allowed(i, len, e.word) else { continue }
-                    nodes.append(LatticeNode(start: i, length: len, word: e.word, literal: nil, key: key, weight: e.readingWeight))
-                    taken += 1
+                if let scores {
+                    // 前幾名以外，每個字都在模型清單裡的詞也放進去：模型認得少見的人名用字。
+                    for index in entries.indices {
+                        let e = entries[index]
+                        let (extra, complete) = scores.score(Int(e.word), at: i, length: len, in: lm.words, lift: lift[index])
+                        guard taken < beam || complete, allowed(i, len, e.word) else { continue }
+                        nodes.append(LatticeNode(start: i, length: len, word: e.word, literal: nil, key: key,
+                                                 weight: e.readingWeight + extra, modelGap: scores.gap(extra, at: i, length: len)))
+                        taken += 1
+                    }
+                } else {
+                    for e in entries where taken < beam {
+                        guard allowed(i, len, e.word) else { continue }
+                        nodes.append(LatticeNode(start: i, length: len, word: e.word, literal: nil, key: key, weight: e.readingWeight))
+                        taken += 1
+                    }
                 }
                 // 被釘選的詞就算不在前幾名也要放進去。
                 for p in pins where p.start == i && p.length == len {
                     if !nodes.contains(where: { $0.start == i && $0.length == len && $0.word == p.word }),
-                       let e = entries.first(where: { $0.word == p.word }) {
-                        nodes.append(LatticeNode(start: i, length: len, word: e.word, literal: nil, key: key, weight: e.readingWeight))
+                       let index = entries.firstIndex(where: { $0.word == p.word }) {
+                        let e = entries[index]
+                        let extra = scores?.score(Int(e.word), at: i, length: len, in: lm.words, lift: lift[index]).total ?? 0
+                        nodes.append(LatticeNode(start: i, length: len, word: e.word, literal: nil, key: key, weight: e.readingWeight + extra))
                     }
                 }
                 if !hasLonger { break }
@@ -278,7 +374,7 @@ public struct Decoder {
 
     /// 候選清單。游標在字前面時列出「從游標開始」的詞（長詞在前）；游標在最後時只列出最後一個字。
     /// 同長度依上下文分數排序。該位置是符號時，列出它的全形／半形與同一個鍵上的其他符號。
-    public func candidates(_ tokens: [Token], cursor: Int, walk: [WalkNode]) -> [Candidate] {
+    public func candidates(_ tokens: [Token], cursor: Int, walk: [WalkNode], scores: CharacterScores? = nil) -> [Candidate] {
         let n = tokens.count
         guard n > 0 else { return [] }
         let position = cursor < n ? cursor : n - 1
@@ -295,6 +391,7 @@ public struct Decoder {
             guard tokens[n - 1].syllable != nil else { return [] }
             spans.append((n - 1, 1))
         }
+        let lift = scores == nil ? [] : lm.readingLift
         var result: [Candidate] = []
         for span in spans {
             let key = ReadingKey(tokens[span.start..<(span.start + span.length)].compactMap { $0.syllable?.code })
@@ -303,9 +400,14 @@ public struct Decoder {
             // 前一個詞：選字結果中剛好結束在這個位置的詞（直接輸入的字元依 contextAfterLiteral）；
             // 開頭依 leadingContext；沒有的話是句子邊界。
             let prev = contextAt(walk, span.start, start: leadingContext(tokens))
-            let ranked = entries.map { e -> (LexiconEntry, Float) in
-                var s = lm.logProb(prev, e.word) + e.readingWeight
-                if let adjuster { s += adjuster.bonus(prev: prev, word: e.word, key: key) }
+            let ranked = entries.indices.map { index -> (LexiconEntry, Float) in
+                let e = entries[index]
+                let extra = scores?.score(Int(e.word), at: span.start, length: span.length, in: lm.words, lift: lift[index]).total ?? 0
+                var s = lm.logProb(prev, e.word) + e.readingWeight + extra
+                if let adjuster {
+                    let gap = scores?.gap(extra, at: span.start, length: span.length) ?? 0
+                    s += adjuster.bonus(prev: prev, word: e.word, key: key, modelGap: gap)
+                }
                 return (e, s)
             }.sorted { $0.1 > $1.1 }
             for (e, _) in ranked {
@@ -313,5 +415,14 @@ public struct Decoder {
             }
         }
         return result
+    }
+
+    /// 模型給這個候選詞的分數，比最好的少多少。
+    func modelGap(_ candidate: Candidate, in tokens: [Token], scores: CharacterScores) -> Float? {
+        let span = candidate.start..<(candidate.start + candidate.length)
+        let entries = lm.entries(for: ReadingKey(tokens[span].compactMap { $0.syllable?.code }))
+        guard let word = candidate.word, let index = entries.firstIndex(where: { $0.word == word }) else { return nil }
+        let total = scores.score(Int(word), at: candidate.start, length: candidate.length, in: lm.words, lift: lm.readingLift[index]).total
+        return scores.gap(total, at: candidate.start, length: candidate.length)
     }
 }

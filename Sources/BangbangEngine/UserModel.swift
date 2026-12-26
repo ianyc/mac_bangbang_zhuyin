@@ -9,6 +9,10 @@ import Foundation
 /// - 單詞記憶：只看讀音的一格，勝出者在任何位置都小幅加分。
 /// 每個字詞最多累計 maxCount 次，舊習慣不會累積到改不掉。
 ///
+/// 有神經網路模型時（見 CharacterScores），上下文記憶多記一項：選字當時模型有多不同意。下次勝出者最多補回那麼多，
+/// 所以同樣的句子一定照使用者選的；換成很不一樣的句子、模型更不同意時，聽模型的。
+/// 一律蓋過模型的話，正確率反而比沒有記憶還低（設計文件 5.5）。
+///
 /// 記憶檔（比照 Windows 版）：
 /// - 被別人換掉（例如從另一台電腦複製過來）時，下次開始組字前重新載入；被刪掉就跟著忘掉（見 refresh）。
 /// - 讀到壞掉的記憶檔時保留目前的記憶，下次存檔前把壞檔改名成 `.corrupt` 保留，不直接蓋掉。
@@ -16,6 +20,8 @@ public final class UserModel: ScoreAdjuster {
     struct Record: Codable {
         var count: Int
         var lastUsed: Double
+        /// 只有上下文記錄有，見 Pick.modelGap。Windows 版會略過這一欄。
+        var modelGap: Float?
     }
 
     /// 記憶檔格式。version 2 起，上下文記錄的鍵是「前一個詞\t詞\t讀音」；
@@ -35,6 +41,8 @@ public final class UserModel: ScoreAdjuster {
     struct Pick {
         var count: Int
         var lastUsed: Double
+        /// 選字當時，神經網路模型給它的分數比最好的少多少，取最大的一次；當時沒有模型的話是 nil（見 unknownModelGap）。
+        var modelGap: Float?
     }
 
     /// 檔案的版本：檔案編號、大小、修改時間。存檔是寫新檔再取代原檔，所以每次存檔的檔案編號都不同。
@@ -59,6 +67,8 @@ public final class UserModel: ScoreAdjuster {
     public static let contextualMargin: Float = 4
     /// 單詞記憶的勝出者每選一次加的分數。
     public static let globalBonusPerPick: Float = 0.8
+    /// 選字當時還沒有神經網路模型的記憶（0.3.x 留下的、Windows 版寫的），當成差這麼多：除非模型非常不同意，否則照選。
+    public static let unknownModelGap: Float = 8
 
     let lm: LanguageModel
     let fileURL: URL?
@@ -81,12 +91,12 @@ public final class UserModel: ScoreAdjuster {
         reload()
     }
 
-    public func bonus(prev: UInt32, word: UInt32, key: ReadingKey) -> Float {
+    public func bonus(prev: UInt32, word: UInt32, key: ReadingKey, modelGap: Float = 0) -> Float {
         var b: Float = 0
         if !contextual.isEmpty {
             let slot = ContextSlot(prev: prev, key: key)
             if let picks = contextual[slot], UserModel.winner(of: picks) == word {
-                b += contextualBonus(slot, winner: word)
+                b += contextualBonus(slot, winner: word) + min(modelGap, picks[word]?.modelGap ?? UserModel.unknownModelGap)
             }
         }
         if !global.isEmpty, let picks = global[key], UserModel.winner(of: picks) == word, let pick = picks[word] {
@@ -96,11 +106,12 @@ public final class UserModel: ScoreAdjuster {
     }
 
     /// 記住這次的選字，並寫進記憶檔。prev 可以是 LanguageModel.noContext（接在數字、英文後面）。
-    public func learn(prev: UInt32, word: UInt32, key: ReadingKey, at time: Double = Date().timeIntervalSince1970) {
+    /// modelGap 見 Pick.modelGap。
+    public func learn(prev: UInt32, word: UInt32, key: ReadingKey, modelGap: Float? = nil, at time: Double = Date().timeIntervalSince1970) {
         // 記憶檔被換掉或刪掉的話，先以檔案為準，再加上這次的選字。
         refresh()
         let slot = ContextSlot(prev: prev, key: key)
-        let contextPick = UserModel.add(word, to: &contextual[slot, default: [:]], at: time)
+        let contextPick = UserModel.add(word, to: &contextual[slot, default: [:]], at: time, modelGap: modelGap)
         let globalPick = UserModel.add(word, to: &global[key, default: [:]], at: time)
         contextualBonusCache = [:]
 
@@ -109,7 +120,7 @@ public final class UserModel: ScoreAdjuster {
         // 接在數字、英文後面（不知道前文）的前一個詞不在詞表裡，檔案裡寫成 "<none>"。
         let prevText = prev == LanguageModel.noContext ? LanguageModel.noContextText : lm.words[Int(prev)]
         stored.version = 2
-        stored.contextual["\(prevText)\t\(text)\t\(reading)"] = Record(count: contextPick.count, lastUsed: time)
+        stored.contextual["\(prevText)\t\(text)\t\(reading)"] = Record(count: contextPick.count, lastUsed: time, modelGap: contextPick.modelGap)
         stored.unigram["\(text)\t\(reading)"] = Record(count: globalPick.count, lastUsed: time)
         save()
     }
@@ -144,10 +155,12 @@ public final class UserModel: ScoreAdjuster {
         picks.max { a, b in (a.value.count, a.value.lastUsed) < (b.value.count, b.value.lastUsed) }?.key
     }
 
-    private static func add(_ word: UInt32, to picks: inout [UInt32: Pick], at time: Double) -> Pick {
+    private static func add(_ word: UInt32, to picks: inout [UInt32: Pick], at time: Double, modelGap: Float? = nil) -> Pick {
+        let known = picks[word].map { $0.modelGap ?? unknownModelGap } ?? 0
         var pick = picks[word] ?? Pick(count: 0, lastUsed: time)
         pick.count = min(maxCount, pick.count + 1)
         pick.lastUsed = time
+        if let modelGap { pick.modelGap = max(modelGap, known) }
         picks[word] = pick
         return pick
     }
@@ -233,9 +246,9 @@ public final class UserModel: ScoreAdjuster {
             let readings = parts.count == 3 ? [parts[2]] : readingsOfWord[parts[1]] ?? []
             for reading in readings {
                 guard let syllables = Syllable.parseReading(reading) else { continue }
-                let pick = Pick(count: min(UserModel.maxCount, r.count), lastUsed: r.lastUsed)
+                let pick = Pick(count: min(UserModel.maxCount, r.count), lastUsed: r.lastUsed, modelGap: r.modelGap)
                 contextual[ContextSlot(prev: p, key: ReadingKey(syllables)), default: [:]][w] = pick
-                converted.contextual["\(parts[0])\t\(parts[1])\t\(reading)"] = Record(count: pick.count, lastUsed: pick.lastUsed)
+                converted.contextual["\(parts[0])\t\(parts[1])\t\(reading)"] = Record(count: pick.count, lastUsed: pick.lastUsed, modelGap: pick.modelGap)
             }
         }
         stored = converted

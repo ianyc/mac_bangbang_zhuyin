@@ -11,6 +11,9 @@ guard let bundleID = Bundle.main.bundleIdentifier,
 // 啟動時先載入語言模型，第一次打字就不必等待。
 _ = Shared.lm
 _ = Shared.userModel
+_ = Shared.model
+// 模型的讀音修正表（約 11 毫秒）也先在背景算好。
+if Shared.model.status != .missing { DispatchQueue.global(qos: .userInitiated).async { _ = Shared.lm?.readingLift } }
 withExtendedLifetime(server) {
     NSApplication.shared.run()
 }

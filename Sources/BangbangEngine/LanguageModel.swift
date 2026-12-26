@@ -54,6 +54,8 @@ public final class LanguageModel {
     let skipNext: UnsafeBufferPointer<UInt32>
     let skipValues: UnsafeBufferPointer<Float>
     public let maxPhraseLength: Int
+    private let liftLock = NSLock()
+    private var lift: [Float]?
 
     private init(storage: Storage, words: WordTable, logUnigram: UnsafeBufferPointer<Float>, logBackoff: UnsafeBufferPointer<Float>,
                  bigramStart: UnsafeBufferPointer<UInt32>, bigramNext: UnsafeBufferPointer<UInt32>, bigramLogProb: UnsafeBufferPointer<Float>,
@@ -124,13 +126,29 @@ public final class LanguageModel {
 
     public func hasReading(_ syllable: Syllable) -> Bool { !lookup([syllable.code]).entries.isEmpty }
 
+    /// 每個詞條的讀音，神經網路模型要少扣多少分（ReadingLift）。第一次用到時才算，沒有模型就不佔時間和記憶體。
+    public var readingLift: [Float] {
+        liftLock.withLock {
+            if let lift { return lift }
+            let table = ReadingLift.table(for: self)
+            lift = table
+            return table
+        }
+    }
+
+    /// 依序走過每個讀音：音節，和它的候選詞是第幾個到第幾個詞條。
+    func forEachKey(_ body: (_ codes: UnsafeBufferPointer<UInt16>, _ entries: Range<Int>) -> Void) {
+        for k in 0..<(keyCodeStart.count - 1) {
+            body(UnsafeBufferPointer(rebasing: keyCodes[Int(keyCodeStart[k])..<Int(keyCodeStart[k + 1])]),
+                 Int(entryStart[k])..<Int(entryStart[k + 1]))
+        }
+    }
+
     /// 所有讀音與候選詞（工具與測試用；會建立完整的表，輸入法本身不要呼叫）。
     public var lexicon: [ReadingKey: [LexiconEntry]] {
         var result: [ReadingKey: [LexiconEntry]] = [:]
-        for k in 0..<(keyCodeStart.count - 1) {
-            let key = ReadingKey(Array(keyCodes[Int(keyCodeStart[k])..<Int(keyCodeStart[k + 1])]))
-            result[key] = Array(LexiconEntries(word: entryWord, weight: entryWeight,
-                                               range: Int(entryStart[k])..<Int(entryStart[k + 1])))
+        forEachKey { codes, entries in
+            result[ReadingKey(Array(codes))] = Array(LexiconEntries(word: entryWord, weight: entryWeight, range: entries))
         }
         return result
     }
@@ -209,6 +227,21 @@ public struct WordTable: RandomAccessCollection {
 
     public subscript(i: Int) -> String {
         String(decoding: UnsafeBufferPointer(rebasing: blob[Int(offsets[i])..<Int(offsets[i + 1])]), as: UTF8.self)
+    }
+
+    /// 依序取出詞的每個字（Unicode 碼），不建立字串。
+    @inline(__always)
+    func forEachScalar(_ i: Int, _ body: (UInt32) -> Void) {
+        var k = Int(offsets[i])
+        let end = Int(offsets[i + 1])
+        while k < end {
+            let c = UInt32(blob[k])
+            let count = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4
+            var value = count == 1 ? c : c & (0xFF >> UInt32(count + 1))
+            for j in 1..<count where k + j < end { value = value << 6 | UInt32(blob[k + j] & 0x3F) }
+            body(value)
+            k += count
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 corpus/
 .build/
 build/
+__pycache__/
 *.xcodeproj/xcuserdata/
 .DS_Store
 

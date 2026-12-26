@@ -25,8 +25,23 @@ final class Evaluator {
         trie = ScalarTrie(words: Array(lm.words))
     }
 
+    /// 詞庫裡這個詞的所有讀音，依音節排序。
+    func readings(of word: UInt32) -> [ReadingKey] { readingsOfWord[word] ?? [] }
+
     /// 以詞庫斷詞後，每個詞取最常見的讀音。
     func reading(of text: String) -> [Syllable]? {
+        guard let words = segments(of: text) else { return nil }
+        var result: [Syllable] = []
+        for w in words {
+            guard let keys = readingsOfWord[w] else { return nil }
+            let chosen = keys.max { a, b in score(a, w) < score(b, w) }!
+            result.append(contentsOf: chosen.syllables)
+        }
+        return result
+    }
+
+    /// 以詞庫斷詞：詞頻乘積最大的一種切法。
+    func segments(of text: String) -> [UInt32]? {
         let scalars = Array(text.unicodeScalars.map(\.value))
         let n = scalars.count
         guard n > 0 else { return nil }
@@ -58,13 +73,7 @@ final class Evaluator {
             words.append(word[k])
             k = from[k]
         }
-        var result: [Syllable] = []
-        for w in words.reversed() {
-            guard let keys = readingsOfWord[w] else { return nil }
-            let chosen = keys.max { a, b in score(a, w) < score(b, w) }!
-            result.append(contentsOf: chosen.syllables)
-        }
-        return result
+        return words.reversed()
     }
 
     /// 詞的讀音取「每個字在該讀音下的權重總和」最高者。
@@ -101,9 +110,9 @@ final class Evaluator {
         return a == b || groups.contains { $0.contains(a) && $0.contains(b) }
     }
 
-    /// 每行一句；可用「句子 | 注音」指定讀音（音節以空白分隔）。# 開頭為註解。
-    func evaluate(lines: [String], limit: Int = .max) -> Result {
-        var result = Result()
+    /// 測試句檔：每行一句；可用「句子 | 注音」指定讀音（音節以空白分隔）。# 開頭為註解。
+    func testItems(lines: [String], limit: Int = .max) -> [Item] {
+        var items: [Item] = []
         for line in lines.prefix(limit) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
@@ -115,6 +124,14 @@ final class Evaluator {
                 info("無法轉成注音：\(expected)")
                 continue
             }
+            items.append((expected, syllables))
+        }
+        return items
+    }
+
+    func evaluate(lines: [String], limit: Int = .max) -> Result {
+        var result = Result()
+        for (expected, syllables) in testItems(lines: lines, limit: limit) {
             let decodeStart = Date()
             let got = convert(syllables)
             result.decodeSeconds += Date().timeIntervalSince(decodeStart)
@@ -129,5 +146,52 @@ final class Evaluator {
             }
         }
         return result
+    }
+
+    typealias Item = (expected: String, syllables: [Syllable])
+    /// 第幾句、權重多少時的模型分數。
+    typealias ScoreSource = (_ item: Int, _ weight: Float) -> CharacterScores
+
+    /// PyTorch 對一個測試檔的分數（scripts/neural/evaluate.py --scores 產生）：
+    /// UInt32 每格幾個字；接著每一格依序是那麼多個 Unicode 碼（UInt32）和對數機率（Float）。
+    static func scoreFile(_ path: String, for items: [Item]) throws -> [ModelOutput] {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped)
+        return data.withUnsafeBytes { raw in
+            let count = Int(raw.loadUnaligned(as: UInt32.self))
+            var at = 4
+            return items.map { item in
+                item.syllables.map { _ in
+                    defer { at += count * 8 }
+                    var cell: [(scalar: UInt32, logProb: Float)] = []
+                    for k in 0..<count {
+                        let value = raw.loadUnaligned(fromByteOffset: at + (count + k) * 4, as: Float.self)
+                        // 不是候選字的格子補 -1e9。
+                        if value < -1e8 { break }
+                        cell.append((raw.loadUnaligned(fromByteOffset: at + k * 4, as: UInt32.self), value))
+                    }
+                    return cell
+                }
+            }
+        }
+    }
+
+    /// 把模型分數加進整句選字後的結果，用所有核心計算。
+    func convert(_ items: [Item], weight: Float = 0, scores: ScoreSource? = nil) -> [String] {
+        var results = [String](repeating: "", count: items.count)
+        let size = 256
+        results.withUnsafeMutableBufferPointer { buffer in
+            nonisolated(unsafe) let output = buffer
+            nonisolated(unsafe) let scores = scores
+            DispatchQueue.concurrentPerform(iterations: (items.count + size - 1) / size) { part in
+                for i in (part * size)..<min((part + 1) * size, items.count) {
+                    output[i] = decoder.decode(items[i].syllables.map { .syllable($0) }, scores: scores?(i, weight)).map(\.text).joined()
+                }
+            }
+        }
+        return results
+    }
+
+    static func isCorrect(_ expected: String, _ got: String) -> Bool {
+        expected.count == got.count && zip(expected, got).allSatisfy { equivalent($0, $1) }
     }
 }

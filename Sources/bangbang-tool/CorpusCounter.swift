@@ -1,7 +1,7 @@
 import BangbangEngine
 import Foundation
 
-/// 讀取語料（每篇文章是 JSON 裡的一個 "text" 字串），斷詞後統計單詞與雙連詞次數。
+/// 讀取語料，斷詞後統計單詞與雙連詞次數。
 final class CorpusCounter {
     let trie: ScalarTrie
     let segmentScore: [Float]
@@ -19,7 +19,6 @@ final class CorpusCounter {
     private(set) var tokens: UInt64 = 0
 
     private var isWordChar = [Bool](repeating: false, count: 0x40000)
-    private var scalars: [UInt32] = []
     private var best: [Float] = []
     private var from: [Int32] = []
     private var fromWord: [Int32] = []
@@ -38,109 +37,18 @@ final class CorpusCounter {
     }
 
     func process(file url: URL, stripPTTHeader: Bool) throws {
-        let data = try Data(contentsOf: url, options: .alwaysMapped)
-        let marker = Array("\"text\": \"".utf8)
-        let body = Array("\n內文: ".unicodeScalars.map(\.value))
-        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            var i = 0
-            let n = bytes.count
-            while i + marker.count < n {
-                // 找下一個 "text": "
-                guard bytes[i] == UInt8(ascii: "\""), matches(bytes, at: i, marker) else {
-                    i += 1
-                    continue
-                }
-                i = decodeJSONString(bytes, from: i + marker.count - 1)
-                var start = 0
-                if stripPTTHeader, let pos = find(body, in: scalars) { start = pos + body.count }
-                documents += 1
-                processDocument(from: start, heldout: documents % heldoutEvery == 0)
-                if documents % 200_000 == 0 {
-                    FileHandle.standardError.write("  \(documents) 篇，\(tokens) 個詞，\(bigram.count) 組雙連詞\n".data(using: .utf8)!)
-                }
+        let reader = try CorpusReader(file: url, stripPTTHeader: stripPTTHeader)
+        reader.forEachDocument { scalars, start in
+            documents += 1
+            processDocument(scalars, from: start, heldout: documents % heldoutEvery == 0)
+            if documents % 200_000 == 0 {
+                FileHandle.standardError.write("  \(documents) 篇，\(tokens) 個詞，\(bigram.count) 組雙連詞\n".data(using: .utf8)!)
             }
         }
-    }
-
-    private func matches(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int, _ pattern: [UInt8]) -> Bool {
-        for k in 0..<pattern.count where bytes[i + k] != pattern[k] { return false }
-        return true
-    }
-
-    private func find(_ pattern: [UInt32], in text: [UInt32]) -> Int? {
-        guard text.count >= pattern.count else { return nil }
-        outer: for i in 0...(text.count - pattern.count) {
-            for k in 0..<pattern.count where text[i + k] != pattern[k] { continue outer }
-            return i
-        }
-        return nil
-    }
-
-    /// 解析從 quote 位置開始的 JSON 字串，結果放在 scalars；回傳字串結束後的位置。
-    private func decodeJSONString(_ b: UnsafeBufferPointer<UInt8>, from quote: Int) -> Int {
-        scalars.removeAll(keepingCapacity: true)
-        var i = quote + 1
-        let n = b.count
-        func hex4(_ at: Int) -> UInt32? {
-            guard at + 4 <= n else { return nil }
-            var v: UInt32 = 0
-            for k in 0..<4 {
-                let c = b[at + k]
-                let d: UInt32
-                switch c {
-                case 48...57: d = UInt32(c - 48)
-                case 65...70: d = UInt32(c - 55)
-                case 97...102: d = UInt32(c - 87)
-                default: return nil
-                }
-                v = v << 4 | d
-            }
-            return v
-        }
-        while i < n {
-            let c = b[i]
-            if c == UInt8(ascii: "\"") { return i + 1 }
-            if c == UInt8(ascii: "\\"), i + 1 < n {
-                let e = b[i + 1]
-                i += 2
-                switch e {
-                case UInt8(ascii: "n"), UInt8(ascii: "r"), UInt8(ascii: "t"): scalars.append(10)
-                case UInt8(ascii: "u"):
-                    guard var v = hex4(i) else { continue }
-                    i += 4
-                    if (0xD800..<0xDC00).contains(v), i + 6 <= n, b[i] == UInt8(ascii: "\\"), b[i + 1] == UInt8(ascii: "u"),
-                       let low = hex4(i + 2), (0xDC00..<0xE000).contains(low) {
-                        v = 0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00)
-                        i += 6
-                    }
-                    scalars.append(v)
-                default: scalars.append(UInt32(e))
-                }
-                continue
-            }
-            // UTF-8 解碼
-            if c < 0x80 {
-                scalars.append(UInt32(c))
-                i += 1
-            } else if c < 0xE0, i + 1 < n {
-                scalars.append(UInt32(c & 0x1F) << 6 | UInt32(b[i + 1] & 0x3F))
-                i += 2
-            } else if c < 0xF0, i + 2 < n {
-                scalars.append(UInt32(c & 0x0F) << 12 | UInt32(b[i + 1] & 0x3F) << 6 | UInt32(b[i + 2] & 0x3F))
-                i += 3
-            } else if i + 3 < n {
-                scalars.append(UInt32(c & 0x07) << 18 | UInt32(b[i + 1] & 0x3F) << 12 | UInt32(b[i + 2] & 0x3F) << 6 | UInt32(b[i + 3] & 0x3F))
-                i += 4
-            } else {
-                i += 1
-            }
-        }
-        return n
     }
 
     /// 以「不在詞庫裡的字元」（標點、英數、空白）切成小段，每段斷詞後計數。
-    private func processDocument(from start: Int, heldout isHeldout: Bool) {
+    private func processDocument(_ scalars: [UInt32], from start: Int, heldout isHeldout: Bool) {
         var runStart = -1
         let n = scalars.count
         var i = start
@@ -161,7 +69,7 @@ final class CorpusCounter {
                         heldout.append(String(s))
                     }
                 } else {
-                    countRun(runStart, i, startsSentence: !attached)
+                    countRun(scalars, runStart, i, startsSentence: !attached)
                 }
                 runStart = -1
             }
@@ -176,7 +84,7 @@ final class CorpusCounter {
         }
     }
 
-    private func countRun(_ s: Int, _ e: Int, startsSentence: Bool) {
+    private func countRun(_ scalars: [UInt32], _ s: Int, _ e: Int, startsSentence: Bool) {
         let len = e - s
         let negInf = -Float.greatestFiniteMagnitude
         if best.count < len + 1 {

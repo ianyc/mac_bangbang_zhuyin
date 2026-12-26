@@ -2,7 +2,7 @@
 import XCTest
 
 /// 測試用的迷你語言模型。
-private func makeLM(bigrams: [(String, String, Float)] = [], skips: [(String, String, Float)] = []) -> LanguageModel {
+func makeLM(bigrams: [(String, String, Float)] = [], skips: [(String, String, Float)] = []) -> LanguageModel {
     let words = ["<s>", "你", "妳", "好", "你好", "越", "月", "更新", "難", "南", "用", "越南", "更", "新", "中", "鐘", "文", "聞", "中文"]
     let unigram: [String: Float] = [
         "<s>": -30, "你": -3, "妳": -6, "好": -3, "你好": -4, "越": -6, "月": -4,
@@ -34,7 +34,7 @@ private func makeLM(bigrams: [(String, String, Float)] = [], skips: [(String, St
 
 /// 依大千排列打字；空白鍵為一聲。
 @discardableResult
-private func type(_ session: InputSession, _ keys: String) -> [SessionOutput] {
+func type(_ session: InputSession, _ keys: String) -> [SessionOutput] {
     keys.map { $0 == " " ? session.handle(.space) : session.handle(.character($0, shift: false)) }
 }
 
@@ -659,6 +659,51 @@ final class DecoderTests: XCTestCase {
         tokens.append(.literal("，"))
         tokens.append(.syllable(Syllable("ㄩㄝˋ")!))
         XCTAssertEqual(decoder.decode(tokens).map(\.text).joined(), "你好，月")
+    }
+
+    /// 神經網路模型的分數加進整句選字：會改變選字；手動選過的字仍然優先；全部同分時和沒有模型相同。
+    func testCharacterScores() {
+        let decoder = Decoder(lm: makeLM())
+        let tokens = Syllable.parseReading("ㄩㄝˋ ㄋㄢˊ ㄩㄥˋ")!.map { Token.syllable($0) }
+        func scalar(_ c: String) -> UInt32 { c.unicodeScalars.first!.value }
+        func text(_ scores: CharacterScores?, pins: [Pin] = []) -> String {
+            decoder.decode(tokens, pins: pins, scores: scores).map(\.text).joined()
+        }
+        XCTAssertEqual(text(nil), "越南用")
+        XCTAssertEqual(text(CharacterScores(cells: [[:], [:], [:]], missing: -3)), "越南用", "每個字都沒列出時同分")
+        let difficult = CharacterScores(cells: [[scalar("越"): -0.1, scalar("月"): -3], [scalar("難"): -0.1, scalar("南"): -8],
+                                                [scalar("用"): 0]], missing: -10)
+        XCTAssertEqual(text(difficult), "越難用")
+        XCTAssertEqual(text(difficult, pins: [Pin(start: 0, length: 2, word: 11)]), "越南用", "手動選過的詞")
+        XCTAssertEqual(text(difficult, pins: [Pin(start: 0, length: 1, word: 6)]), "月難用", "手動選過的字")
+    }
+
+    /// 依序取出詞的每個字，和 String 的結果相同（含四個位元組的字）。
+    func testForEachScalar() {
+        let words = ["<s>", "你", "更新", "a", "é", "𠮷野家"]
+        let lm = LanguageModel(words: words, logUnigram: words.map { _ in -1 }, logBackoff: words.map { _ in 0 },
+                               bigramStart: [UInt32](repeating: 0, count: words.count + 1), bigramNext: [], bigramLogProb: [], lexicon: [:])
+        for (i, word) in words.enumerated() {
+            var scalars: [UInt32] = []
+            lm.words.forEachScalar(i) { scalars.append($0) }
+            XCTAssertEqual(scalars, word.unicodeScalars.map(\.value))
+        }
+    }
+
+    /// 前幾名整句（開發工具的實驗用）：第一名和 decode 相同、分數由高到低、文字不重複，分數和 pathScore 一致。
+    func testNBestAgreesWithDecode() {
+        let decoder = Decoder(lm: makeLM(bigrams: [("越", "難", -1)], skips: [("越", "越", 4)]))
+        let plain = Syllable.parseReading("ㄩㄝˋ ㄍㄥ ㄒㄧㄣ ㄩㄝˋ ㄋㄢˊ ㄩㄥˋ")!.map { Token.syllable($0) }
+        var withComma = plain
+        withComma.insert(.literal("，"), at: 3)
+        for tokens in [plain, withComma] {
+            let list = decoder.nbest(tokens, count: 5)
+            XCTAssertEqual(list.count, 5)
+            XCTAssertEqual(list.first?.text, decoder.decode(tokens).map(\.text).joined())
+            XCTAssertEqual(Set(list.map(\.text)).count, list.count, "文字不重複（「更新」和「更」「新」算同一句）")
+            for (a, b) in zip(list, list.dropFirst()) { XCTAssertGreaterThanOrEqual(a.score, b.score) }
+            for c in list { XCTAssertEqual(decoder.pathScore(tokens, c.walk).score, c.score, accuracy: 1e-4) }
+        }
     }
 }
 
