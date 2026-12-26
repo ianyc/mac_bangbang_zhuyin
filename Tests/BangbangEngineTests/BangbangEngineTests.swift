@@ -945,4 +945,39 @@ final class RealModelTests: XCTestCase {
         XCTAssertTrue(top("ㄒㄧˇ", 3).contains("洗"))
         XCTAssertEqual(convert("ㄌㄜˋ ㄙㄜˋ"), "垃圾")
     }
+
+    /// 打 ㄋㄚˇ 是要打「哪」。詞庫有 46 個「那…」的詞也列了 ㄋㄚˇ，重建模型後都不能蓋過「哪…」，但要留在候選清單裡
+    /// （「那怕」只列了 ㄋㄚˇ，拿掉就打不出來）。打 ㄋㄚˋ 照舊是「那」。
+    func testThirdToneNaIsWhich() throws {
+        let lm = try requireModel()
+        let decoder = Decoder(lm: lm)
+        func convert(_ reading: String) -> String {
+            decoder.decode(Syllable.parseReading(reading)!.map { .syllable($0) }).map(\.text).joined()
+        }
+        for (reading, expected) in [
+            ("ㄅㄧㄢ", "邊"), ("ㄕˊ", "時"), ("ㄓ", "隻"), ("ㄅㄣˇ ㄕㄨ", "本書"), ("ㄕㄡˇ ㄍㄜ", "首歌"), ("ㄕˊ ㄏㄡˋ", "時候"), ("ㄐㄧㄢ", "間"),
+        ] {
+            XCTAssertEqual(convert("ㄋㄚˇ " + reading), "哪" + expected)
+            XCTAssertEqual(convert("ㄋㄚˋ " + reading), "那" + expected)
+        }
+        XCTAssertEqual(convert("ㄋㄚˇ"), "哪")
+        XCTAssertEqual(convert("ㄋㄚˋ"), "那")
+        XCTAssertEqual(convert("ㄘㄨㄥˊ ㄋㄚˇ ㄕˊ ㄏㄡˋ ㄎㄞ ㄕˇ"), "從哪時候開始", "前後文常接「那時候」")
+        XCTAssertEqual(convert("ㄋㄧˇ ㄗㄞˋ ㄋㄚˇ ㄅㄧㄢ"), "你在哪邊")
+
+        let na3 = Syllable("ㄋㄚˇ")!
+        var phrases = 0
+        for (key, entries) in lm.lexicon where key.codes.count > 1 && key.codes[0] == na3.code {
+            for entry in entries where lm.words[Int(entry.word)].hasPrefix("那") {
+                phrases += 1
+                let tokens = key.syllables.map { Token.syllable($0) }
+                let walk = decoder.decode(tokens)
+                XCTAssertTrue(walk.map(\.text).joined().hasPrefix("哪"), key.syllables.description)
+                XCTAssertTrue(decoder.candidates(tokens, cursor: 0, walk: walk).contains { $0.word == entry.word }, "選字時還找得到")
+            }
+        }
+        XCTAssertEqual(phrases, 46)
+        let alone = [Token.syllable(na3)]
+        XCTAssertEqual(decoder.candidates(alone, cursor: 1, walk: decoder.decode(alone)).prefix(2).map(\.text), ["哪", "那"])
+    }
 }

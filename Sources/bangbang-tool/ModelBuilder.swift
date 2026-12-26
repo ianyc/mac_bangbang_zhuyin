@@ -94,14 +94,24 @@ struct ModelBuilder {
         for w in 1..<v {
             let word = dict.words[w]
             for reading in dict.readings[w] {
-                let weight = reading.count > 1 ? 0 : Float(log(readingWeight(word, reading[0], pUni[w], dict)))
-                lexicon[ReadingKey(reading), default: []].append(LexiconEntry(word: UInt32(w), readingWeight: weight))
+                let weight = reading.count > 1 ? phraseReadingWeight(word, reading, pUni, dict) : readingWeight(word, reading[0], pUni[w], dict)
+                lexicon[ReadingKey(reading), default: []].append(LexiconEntry(word: UInt32(w), readingWeight: Float(log(weight))))
             }
         }
         return LanguageModel(words: dict.words, logUnigram: logUnigram, logBackoff: logBackoff,
                              bigramStart: bigramStart, bigramNext: bigramNext, bigramLogProb: bigramLogProb,
                              lexicon: lexicon, skipBoost: skipBoost)
     }
+
+    /// P(讀音 | 多字詞)：沒有資料，一律當 1。只有「那」唸 ㄋㄚˇ 的詞例外，和單字「那」唸 ㄋㄚˇ 一樣低（data/reading-weights.txt）。
+    /// 打 ㄋㄚˇ 是要打「哪」，但是詞庫有 46 個「那…」的詞也列了 ㄋㄚˇ，而「那邊」比「哪邊」常見得多，不扣分就一定會贏。
+    /// 只扣分、不拿掉這個讀音：「那怕」這類詞只列了 ㄋㄚˇ，要留在候選清單裡。
+    func phraseReadingWeight(_ word: String, _ reading: [Syllable], _ pUni: [Double], _ dict: SourceDictionary) -> Double {
+        guard let na = dict.wordIndex["那"], zip(word, reading).contains(where: { $0 == "那" && $1 == ModelBuilder.na3 }) else { return 1 }
+        return readingWeight("那", ModelBuilder.na3, pUni[Int(na)], dict)
+    }
+
+    private static let na3 = Syllable("ㄋㄚˇ")!
 
     /// P(讀音 | 字)：只對破音字有意義。
     func readingWeight(_ char: String, _ reading: Syllable, _ p: Double, _ dict: SourceDictionary) -> Double {

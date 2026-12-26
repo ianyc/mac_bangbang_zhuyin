@@ -32,7 +32,11 @@ struct WordTest {
                 guard span.count > 1 else { continue }
                 let word = String(text[span]), before = context + String(text[..<span.lowerBound])
                 let usual = Array(item.syllables[span])
-                for reading in [usual] + evaluator.readings(of: part).map(\.syllables).filter({ $0 != usual }) {
+                // 建模型時已經扣分的讀音不算（「那邊」唸 ㄋㄚˇ ㄅㄧㄢ）：打這個音的人不是要打這個詞。
+                let others = evaluator.readings(of: part).filter { key in
+                    key.syllables != usual && evaluator.lm.entries(for: key).contains { $0.word == part && $0.readingWeight == 0 }
+                }
+                for reading in [usual] + others.map(\.syllables) {
                     let single = (expected: word, syllables: reading)
                     alone.append(Case(item: single, context: "", span: 0..<span.count, usual: reading == usual))
                     following.append(Case(item: single, context: before, span: 0..<span.count, usual: reading == usual))

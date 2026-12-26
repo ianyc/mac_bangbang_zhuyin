@@ -16,15 +16,15 @@ public enum ReadingLift {
     public static let rareLimit: Float = 0.1
 
     /// 抽樣的比例（總和不一定是 1）。模型檔的讀音比例是給整句選字用的，罕用讀音也要打得出來，所以給得比較寬。
-    /// 拿來抽籤會抽到太多：「那」有 5% 變成 ㄋㄚˇ，模型就會在該選「哪」的地方選「那」。比例低於 limit 的讀音再降到十分之一。
+    /// 拿來抽籤會抽到太多：「會」有 3% 變成 ㄎㄨㄞˋ，模型就會在該選「快」的地方選「會」。比例低於 limit 的讀音再降到十分之一。
     public static func damped(_ weights: [Float], below limit: Float) -> [Float] {
         let total = weights.reduce(0, +)
         return weights.map { $0 / total < limit ? $0 / total * 0.1 : $0 / total }
     }
 
     /// 詞庫每一個詞條（依 entryWord 的順序）要少扣多少（對數機率），大多是 0。
+    /// 建模型時已經扣分的讀音不修正（「那邊」唸 ㄋㄚˇ ㄅㄧㄢ）：打這個音的人本來就不是要打這個詞。
     static func table(for lm: LanguageModel) -> [Float] {
-        let (na, na3) = (Unicode.Scalar("那").value, Syllable("ㄋㄚˇ")!.code)
         func reading(_ scalar: UInt32, _ code: UInt16) -> UInt64 { UInt64(scalar) << 16 | UInt64(code) }
         // 單字各種讀音的比例。
         var single: [UInt64: Float] = [:]
@@ -44,28 +44,25 @@ public enum ReadingLift {
                 }
             }
         }
-        var readings: [UInt32: [(entry: Int, weight: Float, corrected: Bool)]] = [:]
+        var readings: [UInt32: [(entry: Int, weight: Float)]] = [:]
         lm.forEachKey { codes, entries in
             guard codes.count > 1 else { return }
             for i in entries where count[Int(lm.entryWord[i])] > 1 {
                 var position = 0
                 var weight: Float = 0
-                // 「那」唸 ㄋㄚˇ 就是「哪」：照模型的意見，ㄋㄚˇ ㄅㄧㄢ 才會是「哪邊」。
-                var corrected = true
                 lm.words.forEachScalar(Int(lm.entryWord[i])) { scalar in
                     guard position < codes.count else { return }
                     if known.contains(scalar) { weight += single[reading(scalar, codes[position])] ?? missingWeight }
-                    if scalar == na, codes[position] == na3 { corrected = false }
                     position += 1
                 }
-                readings[lm.entryWord[i], default: []].append((i, exp(weight), corrected))
+                readings[lm.entryWord[i], default: []].append((i, exp(weight)))
             }
         }
         var lift = [Float](repeating: 0, count: lm.entryWord.count)
         for list in readings.values {
             let shares = damped(list.map(\.weight), below: rareLimit)
             let total = shares.reduce(0, +)
-            for (item, share) in zip(list, shares) where item.corrected && share / total < assumedShare {
+            for (item, share) in zip(list, shares) where lm.entryWeight[item.entry] == 0 && share / total < assumedShare {
                 lift[item.entry] = log(assumedShare * total / share)
             }
         }
